@@ -1,34 +1,43 @@
-# Ubuntu 26.04 操作系统课程设计
+# 操作系统课程设计 · 六题整合版 v2.0.0
 
-## 整合版 v1.1.0
-
-在虚拟机中以普通用户进入 `~/os246-integrated`，执行 `bash os246.sh` 打开菜单。原有 `~/os246` 保留独立版。源码包解压到其他位置时，从解压后的项目根目录运行。
-
-| 命令 | 功能 |
-|---|---|
-| `bash os246.sh check` | 检查内核、工具、模块与设备占用，不加载模块 |
-| `bash os246.sh quick` | 依次测试三题，调度每组一轮，混合负载 2 秒 |
-| `bash os246.sh full` | 依次测试三题，调度每组五轮，混合负载 10 秒 |
-| `bash os246.sh 2`、`bash os246.sh 4`、`bash os246.sh 6` | 只构建并运行指定题目 |
-
-程序按需调用 sudo。启动前检查资源占用，串行运行避免互相影响，遇到错误即停止。第 6 题只使用当次新建的内存盘。每轮记录放在 results/ 下的独立目录，打开 index.html 查看本轮汇总。快速演示用于检查功能，统计分析请使用完整测试。初版实测数据保存在 evidence/，与新结果分开。
-
-Git 标签 v1.0.0 保存独立版，v1.1.0 保存整合版。用 `git diff --stat v1.0.0 v1.1.0` 比较改动。离线包可用 `git clone OS246.bundle os246-integrated` 恢复历史。第 1、3、5 题仍由队友提供，接口约定见技术方案。
-
-第 2、4、6 题各自独立。请在 x86-64 Ubuntu 虚拟机内操作。先保存快照，使用与运行内核匹配的头文件。源码目录可复制，生成的内核模块和 BTF 头文件只用于当前内核。
-
-## 编译
+在 Ubuntu 26.04 虚拟机内以普通用户运行。当前部署位置为 `~/os-v2`。旧的 `~/os246` 和 `~/os246-integrated` 仍可独立使用。
 
 ```bash
-cd ~/os246-integrated
-sudo apt install build-essential clang libbpf-dev libelf-dev zlib1g-dev linux-headers-$(uname -r)
-uname -r
+cd ~/os-v2
+bash oslab.sh check
+bash oslab.sh
+```
+
+| 命令 | 行为 |
+|---|---|
+| `bash oslab.sh 1` 至 `bash oslab.sh 6` | 单项构建和测试。第 5 题镜像测试无需 sudo |
+| `bash oslab.sh quick` | 六题及四项联调，调度每组一轮，混合负载 2 秒 |
+| `bash oslab.sh full` | 正式验收，调度每组五轮，混合负载 10 秒，内存申请 512 MiB |
+| `bash oslab.sh joint` | 只做四项联合实验，重新构建依赖 |
+| `bash tests/guards.sh` | 完成构建后单独检查异常输入、并发运行和已有设备保护 |
+
+运行结果按日期、模式和随机后缀分目录保存在 results/。浏览器打开该轮 index.html 查看汇总，scheduler/report.html 查看调度图表。快速和完整模式可用 `python3 verify_results.py 结果目录` 复核，保留原有目录名以识别轮次。脚本按需调用 sudo，若已存在同名模块、盘或调度器，请先确认占用方，避免直接卸载。不要并行运行旧版入口和六题入口。
+
+## 构建与协作
+
+仅支持本次验证过的 x86-64 Ubuntu 环境，建议至少两个可用 vCPU 和 2 GiB 空闲内存。确认 bpftool 可用、内核提供 BTF 和 sched_ext，加载模块须符合虚拟机签名策略。生成文件与运行内核相关，跨虚拟机请重新构建。
+
+```bash
+sudo apt install build-essential clang libbpf-dev libelf-dev zlib1g-dev linux-headers-$(uname -r) python3
 bpftool version
-cat /sys/kernel/sched_ext/state
 make clean && make
 ```
 
-若系统已有独立 bpftool 则无需额外安装 linux-tools。检查 CONFIG_SCHED_CLASS_EXT=y 和 CONFIG_DEBUG_INFO_BTF=y。若虚拟机强制模块签名，按本机 MOK 流程为两个模块签名。请勿让测试脚本覆盖已有结果目录。
+- 合作者的内存统计、字符设备管道和 SFS 分别位于 task1、task3、task5。v1.2.0 保存导入时的源码，不包含对方预编译文件和旧日志。
+- task2、task4、task6 延续我方实现。task2 与 v1.1.0 保持一致。os246.sh 保留三题旧入口，六题使用 oslab.sh。
+- v1.3.0 为独立模块构建基线，v2.0.0 为六题发布版。用 `git clone OS-v2.0.0.bundle os-v2` 恢复离线仓库。evidence/ 为旧版三题历史数据，六题实测见独立的 v2-evidence.zip。
+- 实测版本、限制、代码分工和复现步骤见 [六题实现与验收](六题实现与验收.md)。[原三题说明](技术方案与实现说明.md) 仅记录 v1 阶段。
+
+## 第 1、3、5 题
+
+1. 第 1 题输出五阶段 RSS、缺页变化、连续采样和 Slab 双路径校验，见 memory.csv 与 task1.log。交换区从 /proc/meminfo 获取。
+2. 第 3 题 reader 的数据走标准输出，诊断走标准错误。两个 kpipe 设备分别承载往返方向。脚本验证空读、满写、回绕内容和原生 pipe 对照。
+3. 第 5 题手动演示可执行 `task5/sfs format demo.img`，再用 `echo hello | task5/sfs write demo.img hello` 和 `task5/sfs cat demo.img hello`。镜像必须为新路径。设备模式只接受 /dev/osram0，使用前 16 MiB。推荐使用 joint 模式自动创建、验证和释放。
 
 ## 第 2 题
 
@@ -68,7 +77,7 @@ sudo bash task6/test.sh
 sudo insmod task6/osram.ko
 sudo udevadm settle
 lsblk /dev/osram0
-# 由第 5 题初始化并使用此空盘，完成后关闭文件及挂载，按需导出数据
+# 新盘上可使用 sudo task5/sfs format /dev/osram0 及其他 SFS 命令，结束前导出所需数据
 sudo rmmod osram
 ```
 
