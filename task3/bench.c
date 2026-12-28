@@ -21,6 +21,9 @@
 
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <signal.h>
+#include <sched.h>
+#include <sys/prctl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -80,6 +83,7 @@ static int write_full(int fd, const char *buf, size_t n)
 				continue;
 			return -1;
 		}
+		if (!w) return -1;
 		off += (size_t)w;
 	}
 	return 0;
@@ -122,8 +126,8 @@ static int test_rtt(void)
 #ifdef F_SETPIPE_SZ
 		/* 与 kpipe 缓冲区容量对齐, 保证公平对比 */
 		if (pipe_size > 0) {
-			fcntl(p2c[1], F_SETPIPE_SZ, pipe_size);
-			fcntl(c2p[1], F_SETPIPE_SZ, pipe_size);
+			if (fcntl(p2c[1], F_SETPIPE_SZ, pipe_size) != pipe_size) return -1;
+			if (fcntl(c2p[1], F_SETPIPE_SZ, pipe_size) != pipe_size) return -1;
 		}
 #endif
 	}
@@ -135,6 +139,7 @@ static int test_rtt(void)
 	}
 
 	if (pid == 0) {
+		if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() == 1) _exit(1);
 		/* ---------- 子进程: 读 1 字节, 回写 1 字节 ---------- */
 		int rfd, wfd;
 		char rc;
@@ -191,12 +196,16 @@ static int test_rtt(void)
 			if (write_full(wfd, &c, 1) < 0) {
 				fprintf(stderr, "[parent] 预热 write 失败: %s\n",
 					strerror(errno));
-				break;
+				kill(pid, SIGKILL);
+				waitpid(pid, NULL, 0);
+				return -1;
 			}
 			if (read_full(rfd, &c, 1) < 0) {
 				fprintf(stderr, "[parent] 预热 read 失败: %s\n",
 					strerror(errno));
-				break;
+				kill(pid, SIGKILL);
+				waitpid(pid, NULL, 0);
+				return -1;
 			}
 		}
 
@@ -205,19 +214,23 @@ static int test_rtt(void)
 			if (write_full(wfd, &c, 1) < 0) {
 				fprintf(stderr, "[parent] write 失败: %s\n",
 					strerror(errno));
-				break;
+				kill(pid, SIGKILL);
+				waitpid(pid, NULL, 0);
+				return -1;
 			}
 			if (read_full(rfd, &c, 1) < 0) {
 				fprintf(stderr, "[parent] read 失败: %s\n",
 					strerror(errno));
-				break;
+				kill(pid, SIGKILL);
+				waitpid(pid, NULL, 0);
+				return -1;
 			}
 		}
 		t1 = now_sec();
 
 		close(wfd);
 		close(rfd);
-		waitpid(pid, &status, 0);
+		if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) return -1;
 
 		{
 			double el = t1 - t0;
@@ -262,7 +275,7 @@ static int test_throughput(void)
 		}
 #ifdef F_SETPIPE_SZ
 		if (pipe_size > 0)
-			fcntl(p2c[1], F_SETPIPE_SZ, pipe_size);
+			if (fcntl(p2c[1], F_SETPIPE_SZ, pipe_size) != pipe_size) return -1;
 #endif
 	}
 
@@ -274,6 +287,7 @@ static int test_throughput(void)
 	}
 
 	if (pid == 0) {
+		if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() == 1) _exit(1);
 		/* ---------- 子进程: 读空 ---------- */
 		int rfd;
 		char *rb = malloc(chunk);
@@ -310,7 +324,7 @@ static int test_throughput(void)
 
 		close(rfd);
 		free(rb);
-		_exit(0);
+		_exit(got != total_bytes);
 	}
 
 	/* ---------- 父进程: 写入 ---------- */
@@ -340,15 +354,16 @@ static int test_throughput(void)
 			if (write_full(wfd, buf, want) < 0) {
 				fprintf(stderr, "[parent] write 失败: %s\n",
 					strerror(errno));
-				break;
+				kill(pid, SIGKILL);
+				waitpid(pid, NULL, 0);
+				return -1;
 			}
 			sent += (long)want;
 		}
-		t1 = now_sec();
-
 		close(wfd);
-		waitpid(pid, &status, 0);
+		if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) return -1;
 
+		t1 = now_sec();
 		{
 			double el = t1 - t0;
 			double mbps = el > 0 ? (double)sent / el / (1024.0 * 1024.0) : 0;
@@ -393,6 +408,12 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	if (rtt_iters <= 0 || total_bytes <= 0 || !chunk) return 2;
+	if (getenv("OS246_EXT")) {
+		struct sched_param param = {0};
+		if (sched_setscheduler(0, 7, &param) || sched_getscheduler(0) != 7) return 1;
+		printf("policy=SCHED_EXT\n");
+	}
 	printf("=== kpipe 基准测试: transport=%s ===\n", transport);
 
 	if (test_rtt() < 0)

@@ -5,8 +5,9 @@
 # =====================================================================
 set -u
 
-IMG=results/fs.img
-OUT=results
+OUT=$(mktemp -d)
+IMG=$OUT/fs.img
+trap 'rm -rf -- "$OUT"' EXIT
 mkdir -p "$OUT"
 
 if [ ! -x ./sfs ]; then
@@ -168,8 +169,8 @@ for i in $(seq 1 130); do
         break
     fi
 done
-echo "  实际创建 $CREATED 个文件 (上限应为 128)"
-if [ "$CREATED" -ge 120 ] && [ "$CREATED" -le 128 ]; then
+echo "  实际创建 $CREATED 个文件 (上限应为 127，根目录占用 inode 0)"
+if [ "$CREATED" -eq 127 ]; then
     ok "目录项上限正确 (创建到 $CREATED 个后拒绝)"
 else
     bad "目录项上限异常 (创建了 $CREATED 个)"
@@ -192,10 +193,10 @@ while [ $i -lt 10 ]; do
         break
     fi
 done
-if [ $i -lt 10 ]; then
+if [ $i -eq 4 ]; then
     ok "空间耗尽时正确报错 (成功写入 $i 个 4MB 文件后拒绝)"
 else
-    echo "  [提示] 未触发空间不足, 可忽略此项"
+    bad "写满结果不符合预期"
 fi
 ./sfs fsck "$OUT/full2.img" > "$OUT/fsck_full.log" 2>&1
 if grep -q "文件系统一致" "$OUT/fsck_full.log"; then
@@ -214,7 +215,7 @@ expect_ok "主镜像 fsck" ./sfs fsck "$IMG"
 echo
 echo "==================================================================="
 echo " 测试汇总: 通过 $PASS 项, 失败 $FAIL 项"
-echo " 结果文件: $OUT/"
+echo " 临时镜像将在退出时清理"
 echo
 echo " 报告要点 (题目要求 4): 文件操作与底层存储结构的关系"
 echo "   创建: inode位图分配 + inode表初始化 + 目录块追加目录项"

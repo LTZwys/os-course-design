@@ -60,7 +60,7 @@ static void on_int(int sig)
 
 static void usage(const char *p)
 {
-	printf("用法: %s [-d 设备] [-t 超时秒] [-n 最大字节数] [-q] [-h]\n"
+	fprintf(stderr, "用法: %s [-d 设备] [-t 超时秒] [-n 最大字节数] [-q] [-h]\n"
 	       "  -d PATH  设备节点, 默认 /dev/kpipe0\n"
 	       "  -t SEC   总超时秒数, 默认不限 (一直阻塞等待)\n"
 	       "  -n N     最多读取 N 字节后退出\n"
@@ -140,10 +140,10 @@ int main(int argc, char **argv)
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 
-	printf("[reader] pid=%d 已打开 %s (阻塞模式)\n", getpid(), dev_path);
-	printf("[reader] 提示: 另开终端执行 "
+	fprintf(stderr, "[reader] pid=%d 已打开 %s (阻塞模式)\n", getpid(), dev_path);
+	fprintf(stderr, "[reader] 提示: 另开终端执行 "
 	       "'ps -o pid,stat,pcpu,comm -p %d' 观察阻塞状态\n", getpid());
-	printf("[reader] 等待数据中 (缓冲区为空时本进程睡眠)...\n");
+	fprintf(stderr, "[reader] 等待数据中 (缓冲区为空时本进程睡眠)...\n");
 	fflush(stdout);
 
 	t_start = time(NULL);
@@ -152,14 +152,14 @@ int main(int argc, char **argv)
 		ssize_t n;
 
 		if (interrupted) {
-			printf("\n[reader] 收到中断信号, 退出\n");
+			fprintf(stderr, "\n[reader] 收到中断信号, 退出\n");
 			break;
 		}
 
 		if (timeout_sec > 0) {
 			t_now = time(NULL);
 			if (t_now - t_start >= timeout_sec) {
-				printf("\n[reader] 超时 %d 秒未读满, 退出\n", timeout_sec);
+				fprintf(stderr, "\n[reader] 超时 %d 秒未读满, 退出\n", timeout_sec);
 				ret = 2;
 				break;
 			}
@@ -174,18 +174,22 @@ int main(int argc, char **argv)
 		if (n > 0) {
 			total += n;
 			if (!quiet) {
-				if (write(STDOUT_FILENO, buf, (size_t)n) < 0)
-					break;
+				for (ssize_t off = 0; off < n;) {
+					ssize_t w = write(STDOUT_FILENO, buf + off, n - off);
+					if (w < 0 && errno == EINTR) continue;
+					if (w <= 0) return 1;
+					off += w;
+				}
 			}
 			if (max_bytes > 0 && total >= max_bytes) {
-				printf("\n[reader] 已读满 %ld 字节, 退出\n", max_bytes);
+				fprintf(stderr, "\n[reader] 已读满 %ld 字节, 退出\n", max_bytes);
 				break;
 			}
 			continue;
 		}
 
 		if (n == 0) {
-			printf("\n[reader] read 返回 0 (EOF)\n");
+			fprintf(stderr, "\n[reader] read 返回 0 (EOF)\n");
 			break;
 		}
 
@@ -193,7 +197,7 @@ int main(int argc, char **argv)
 		if (errno == EINTR) {
 			/* 被 SIGALRM 打断: 检查 EOF */
 			if (is_eof(fd, &seen_writer)) {
-				printf("\n[reader] 所有写者已关闭且缓冲区已读空, EOF 退出\n");
+				fprintf(stderr, "\n[reader] 所有写者已关闭且缓冲区已读空, EOF 退出\n");
 				break;
 			}
 			continue;
@@ -206,18 +210,18 @@ int main(int argc, char **argv)
 
 	alarm(0);
 
-	printf("[reader] 共读取 %ld 字节\n", total);
+	fprintf(stderr, "[reader] 共读取 %ld 字节\n", total);
 
 	if (ioctl(fd, KPIPE_IOC_GET_STATS, &st) == 0) {
-		printf("[reader] 驱动统计: 累计写入=%llu 累计读出=%llu "
+		fprintf(stderr, "[reader] 驱动统计: 累计写入=%llu 累计读出=%llu "
 		       "读睡眠=%llu 次 写睡眠=%llu 次\n",
 		       (unsigned long long)st.bytes_written,
 		       (unsigned long long)st.bytes_read,
 		       (unsigned long long)st.read_sleeps,
 		       (unsigned long long)st.write_sleeps);
-		printf("[reader] 说明: 读睡眠次数 = 缓冲区为空时本进程被驱动挂起的次数\n");
+		fprintf(stderr, "[reader] 说明: 读睡眠次数 = 缓冲区为空时本进程被驱动挂起的次数\n");
 	}
 
 	close(fd);
-	return ret;
+	return (max_bytes > 0 && total < max_bytes) ? 2 : ret;
 }

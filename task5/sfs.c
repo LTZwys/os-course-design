@@ -59,6 +59,11 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/sysmacros.h>
+#include <sys/file.h>
 
 /* ================= 常量定义 ================= */
 #define SFS_MAGIC        0x53465331u	/* "SFS1" */
@@ -162,17 +167,19 @@ static void bmp_clear(uint8_t *bmp, uint32_t i)
 /* ================= 块读写 ================= */
 static void blk_read(struct sfs *fs, uint32_t blk, void *buf)
 {
+	if (blk >= TOTAL_BLOCKS) die("逻辑块越界");
 	if (fseek(fs->fp, (long)blk * BLOCK_SIZE, SEEK_SET) != 0)
 		die_errno("fseek 读块");
 	if (fread(buf, 1, BLOCK_SIZE, fs->fp) != BLOCK_SIZE) {
 		if (ferror(fs->fp))
 			die_errno("fread 读块");
-		memset(buf, 0, BLOCK_SIZE);	/* 镜像末尾不足时补零 */
+		die("块读取不完整");
 	}
 }
 
 static void blk_write(struct sfs *fs, uint32_t blk, const void *buf)
 {
+	if (blk >= TOTAL_BLOCKS) die("逻辑块越界");
 	if (fseek(fs->fp, (long)blk * BLOCK_SIZE, SEEK_SET) != 0)
 		die_errno("fseek 写块");
 	if (fwrite(buf, 1, BLOCK_SIZE, fs->fp) != BLOCK_SIZE)
@@ -543,6 +550,44 @@ static void sfs_write_meta(struct sfs *fs)
 	blk_write(fs, fs->sb.blk_block_bmp, buf);
 }
 
+/* One layout, two backends. Never resize a block device. */
+static FILE *backend(const char *path, int format)
+{
+	const int ram = !strcmp(path, "/dev/osram0");
+	const off_t bytes = (off_t)TOTAL_BLOCKS * BLOCK_SIZE;
+	struct stat st;
+	int flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC;
+	if (ram) flags |= O_EXCL;
+	else if (format) flags |= O_CREAT | O_EXCL;
+	int fd = open(path, flags, 0600);
+	if (fd < 0 || fstat(fd, &st) || flock(fd, LOCK_EX | LOCK_NB))
+		die_errno("打开独占 SFS 后端");
+	if (ram) {
+		unsigned int maj, min;
+		unsigned long long capacity;
+		FILE *info = fopen("/sys/block/osram0/dev", "r");
+		if (!info || fscanf(info, "%u:%u", &maj, &min) != 2 ||
+		    !S_ISBLK(st.st_mode) || st.st_rdev != makedev(maj,min) ||
+		    access("/sys/module/osram", F_OK) || ioctl(fd, BLKGETSIZE64, &capacity) ||
+		    capacity != 320ULL * 1024 * 1024)
+			die("拒绝未知设备或容量");
+		fclose(info);
+		if (format) {
+			char buf[BLOCK_SIZE], zero[BLOCK_SIZE] = {0};
+			for (off_t off = 0; off < bytes; off += BLOCK_SIZE)
+				if (pread(fd, buf, sizeof(buf), off) != BLOCK_SIZE ||
+				    memcmp(buf, zero, sizeof(buf))) die("SFS 区域已有数据");
+		}
+	} else {
+		if (!S_ISREG(st.st_mode)) die("只接受普通镜像或 /dev/osram0");
+		if (format && ftruncate(fd, bytes)) die_errno("创建镜像");
+		if (!format && st.st_size != bytes) die("镜像长度错误");
+	}
+	FILE *fp = fdopen(fd, "r+b");
+	if (!fp) die_errno("fdopen");
+	return fp;
+}
+
 static struct sfs *sfs_open(const char *path, int create)
 {
 	struct sfs *fs = calloc(1, sizeof(*fs));
@@ -552,7 +597,7 @@ static struct sfs *sfs_open(const char *path, int create)
 		die("malloc 失败");
 
 	fs->path = strdup(path);
-	fs->fp = fopen(path, create ? "w+b" : "r+b");
+	fs->fp = backend(path, create);
 	if (!fs->fp) {
 		free(fs->path);
 		free(fs);
@@ -562,7 +607,11 @@ static struct sfs *sfs_open(const char *path, int create)
 	blk_read(fs, BLK_SUPER, buf);
 	memcpy(&fs->sb, buf, sizeof(fs->sb));
 
-	if (fs->sb.magic != SFS_MAGIC) {
+	if (fs->sb.magic != SFS_MAGIC || fs->sb.block_size != BLOCK_SIZE ||
+	    fs->sb.total_blocks != TOTAL_BLOCKS || fs->sb.inode_count != INODE_COUNT ||
+	    fs->sb.blk_inode_bmp != BLK_INODE_BMP || fs->sb.blk_block_bmp != BLK_BLOCK_BMP ||
+	    fs->sb.blk_inode_table != BLK_INODE_TABLE || fs->sb.blk_root_dir != BLK_ROOT_DIR ||
+	    fs->sb.blk_data_start != BLK_DATA_START) {
 		fprintf(stderr, "错误: %s 不是有效的 SFS 镜像 (magic=0x%08x)\n",
 			path, fs->sb.magic);
 		fprintf(stderr, "提示: 请先执行  sfs format %s\n", path);
@@ -581,9 +630,9 @@ static void sfs_close(struct sfs *fs)
 {
 	if (fs->dirty) {
 		sfs_write_meta(fs);
-		fflush(fs->fp);
+		if (fflush(fs->fp) || fsync(fileno(fs->fp))) die_errno("同步后端");
 	}
-	fclose(fs->fp);
+	if (fclose(fs->fp)) die_errno("关闭后端");
 	free(fs->path);
 	free(fs);
 }
@@ -599,22 +648,11 @@ static void cmd_format(const char *path)
 	struct sfs_inode ino;
 	struct sfs_dirent dirs[BLOCK_SIZE / DIRENT_SIZE];
 
-	fp = fopen(path, "w+b");
-	if (!fp)
-		die_errno("创建镜像文件");
-
-	/* 扩展到指定大小 */
-	if (fseek(fp, (long)TOTAL_BLOCKS * BLOCK_SIZE - 1, SEEK_SET) != 0)
-		die_errno("fseek 扩展镜像");
-	fputc(0, fp);
-	fflush(fp);
-	fclose(fp);
-
+	fp = backend(path, 1);
 	fs = calloc(1, sizeof(*fs));
-	if (!fs)
-		die("malloc 失败");
+	if (!fs) die("malloc 失败");
 	fs->path = strdup(path);
-	fs->fp = fopen(path, "r+b");
+	fs->fp = fp;
 	if (!fs->fp)
 		die_errno("重新打开镜像");
 
@@ -661,8 +699,8 @@ static void cmd_format(const char *path)
 	dir_store(fs, dirs);
 
 	sfs_write_meta(fs);
-	fflush(fs->fp);
-	fclose(fs->fp);
+	if (fflush(fs->fp) || fsync(fileno(fs->fp))) die_errno("同步后端");
+	if (fclose(fs->fp)) die_errno("关闭后端");
 	free(fs->path);
 	free(fs);
 

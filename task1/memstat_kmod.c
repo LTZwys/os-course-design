@@ -41,7 +41,7 @@ static int memstat_show(struct seq_file *m, void *v)
 	struct sysinfo si;
 	unsigned long events[NR_VM_EVENT_ITEMS];
 	unsigned long total_kb, free_kb, avail_kb;
-	unsigned long slab_bytes;
+	unsigned long slab_pages;
 
 	si_meminfo(&si);
 
@@ -60,9 +60,9 @@ static int memstat_show(struct seq_file *m, void *v)
 	memset(events, 0, sizeof(events));
 	all_vm_events(events);
 
-	/* Slab 计数器单位已经是字节 */
-	slab_bytes = global_node_page_state(NR_SLAB_RECLAIMABLE_B) +
-		     global_node_page_state(NR_SLAB_UNRECLAIMABLE_B);
+	/* 按页读取，与内核 /proc/meminfo 一致 */
+	slab_pages = global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B) +
+		     global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B);
 
 	seq_printf(m, "=== 内核模块内存统计 (/proc/%s) ===\n", PROC_NAME);
 
@@ -78,11 +78,8 @@ static int memstat_show(struct seq_file *m, void *v)
 		   global_node_page_state(NR_FILE_PAGES) * (PAGE_SIZE >> 10));
 	seq_printf(m, "  AnonPages     : %10lu kB\n",
 		   global_node_page_state(NR_ANON_MAPPED) * (PAGE_SIZE >> 10));
-	seq_printf(m, "  Slab          : %10lu kB\n", slab_bytes >> 10);
-	seq_printf(m, "  SwapTotal     : %10lu kB\n",
-		   si.totalswap * (si.mem_unit >> 10));
-	seq_printf(m, "  SwapFree      : %10lu kB\n",
-		   si.freeswap * (si.mem_unit >> 10));
+	seq_printf(m, "  Slab          : %10lu kB\n", slab_pages * (PAGE_SIZE >> 10));
+	/* si_swapinfo is not exported to modules. Read swap via /proc/meminfo. */
 
 	seq_printf(m, "[页面使用情况]\n");
 	seq_printf(m, "  pgfault       : %10lu   缺页异常总次数\n", events[PGFAULT]);

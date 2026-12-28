@@ -59,9 +59,9 @@ static void sample(const char *tag)
 		perror("execv memstat");
 		_exit(127);
 	} else if (pid > 0) {
-		waitpid(pid, &status, 0);
+		if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) exit(1);
 	} else {
-		perror("fork");
+		perror("fork"); exit(1);
 	}
 }
 
