@@ -1,11 +1,26 @@
 # Ubuntu 26.04 操作系统课程设计
 
+## 整合版 v1.1.0
+
+在虚拟机中以普通用户进入 `~/os246-integrated`，执行 `bash os246.sh` 打开菜单。原有 `~/os246` 保留独立版。源码包解压到其他位置时，从解压后的项目根目录运行。
+
+| 命令 | 功能 |
+|---|---|
+| `bash os246.sh check` | 检查内核、工具、模块与设备占用，不加载模块 |
+| `bash os246.sh quick` | 依次测试三题，调度每组一轮，混合负载 2 秒 |
+| `bash os246.sh full` | 依次测试三题，调度每组五轮，混合负载 10 秒 |
+| `bash os246.sh 2`、`bash os246.sh 4`、`bash os246.sh 6` | 只构建并运行指定题目 |
+
+程序按需调用 sudo。启动前检查资源占用，串行运行避免互相影响，遇到错误即停止。第 6 题只使用当次新建的内存盘。每轮记录放在 results/ 下的独立目录，打开 index.html 查看本轮汇总。快速演示用于检查功能，统计分析请使用完整测试。初版实测数据保存在 evidence/，与新结果分开。
+
+Git 标签 v1.0.0 保存独立版，v1.1.0 保存整合版。用 `git diff --stat v1.0.0 v1.1.0` 比较改动。离线包可用 `git clone OS246.bundle os246-integrated` 恢复历史。第 1、3、5 题仍由队友提供，接口约定见技术方案。
+
 第 2、4、6 题各自独立。请在 x86-64 Ubuntu 虚拟机内操作。先保存快照，使用与运行内核匹配的头文件。源码目录可复制，生成的内核模块和 BTF 头文件只用于当前内核。
 
 ## 编译
 
 ```bash
-cd ~/os246
+cd ~/os246-integrated
 sudo apt install build-essential clang libbpf-dev libelf-dev zlib1g-dev linux-headers-$(uname -r)
 uname -r
 bpftool version
