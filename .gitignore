@@ -15,3 +15,10 @@ task2/vmlinux.h
 task2/slice.skel.h
 results/
 *.tmp
+/coworker/
+/task1/memstat
+/task1/memtest
+/task3/bench
+/task3/reader
+/task3/writer
+/task5/sfs
