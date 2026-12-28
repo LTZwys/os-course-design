@@ -1,0 +1,109 @@
+{
+  "workers": [
+    {
+      "pid": 18185,
+      "cpu": 6,
+      "kind": "fixed",
+      "wall_ns": 2372702380,
+      "cpu_ns": 595695116,
+      "cpu_pct": 25.106,
+      "units": 400,
+      "checksum": 10265409717194793985,
+      "voluntary": 1,
+      "involuntary": 208,
+      "policy": 0
+    },
+    {
+      "pid": 18186,
+      "cpu": 7,
+      "kind": "fixed",
+      "wall_ns": 2396429103,
+      "cpu_ns": 600002380,
+      "cpu_pct": 25.037,
+      "units": 400,
+      "checksum": 10265409717194793985,
+      "voluntary": 1,
+      "involuntary": 201,
+      "policy": 0
+    },
+    {
+      "pid": 18187,
+      "cpu": 6,
+      "kind": "fixed",
+      "wall_ns": 2397281740,
+      "cpu_ns": 604006730,
+      "cpu_pct": 25.195,
+      "units": 400,
+      "checksum": 10265409717194793985,
+      "voluntary": 1,
+      "involuntary": 207,
+      "policy": 0
+    },
+    {
+      "pid": 18188,
+      "cpu": 7,
+      "kind": "fixed",
+      "wall_ns": 2404527437,
+      "cpu_ns": 603975945,
+      "cpu_pct": 25.118,
+      "units": 400,
+      "checksum": 10265409717194793985,
+      "voluntary": 1,
+      "involuntary": 203,
+      "policy": 0
+    },
+    {
+      "pid": 18189,
+      "cpu": 6,
+      "kind": "fixed",
+      "wall_ns": 2404095883,
+      "cpu_ns": 599614144,
+      "cpu_pct": 24.941,
+      "units": 400,
+      "checksum": 10265409717194793985,
+      "voluntary": 1,
+      "involuntary": 204,
+      "policy": 0
+    },
+    {
+      "pid": 18190,
+      "cpu": 7,
+      "kind": "fixed",
+      "wall_ns": 2398368643,
+      "cpu_ns": 598017784,
+      "cpu_pct": 24.934,
+      "units": 400,
+      "checksum": 10265409717194793985,
+      "voluntary": 1,
+      "involuntary": 203,
+      "policy": 0
+    },
+    {
+      "pid": 18192,
+      "cpu": 6,
+      "kind": "fixed",
+      "wall_ns": 2405665473,
+      "cpu_ns": 602562317,
+      "cpu_pct": 25.048,
+      "units": 400,
+      "checksum": 10265409717194793985,
+      "voluntary": 1,
+      "involuntary": 205,
+      "policy": 0
+    },
+    {
+      "pid": 18193,
+      "cpu": 7,
+      "kind": "fixed",
+      "wall_ns": 2406794938,
+      "cpu_ns": 602181393,
+      "cpu_pct": 25.02,
+      "units": 400,
+      "checksum": 10265409717194793985,
+      "voluntary": 1,
+      "involuntary": 203,
+      "policy": 0
+    }
+  ],
+  "delay_ns": []
+}

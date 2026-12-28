@@ -1,0 +1,7 @@
+scene,mode,wall_s,million_iters_s,switches,missed_pct,p50_ms,p95_ms,p99_ms
+cpu,default,2.2733,1407.65,1554,,,,
+cpu,fixed,2.2345,1432.1,965,,,,
+cpu,adaptive,2.1788,1468.69,555,,,,
+mixed,default,10.0027,1400.39,9923,0.15,0.0663,3.4397,6.4453
+mixed,fixed,10.0029,1434.48,5227,49.2,12.3538,14.4332,14.4595
+mixed,adaptive,10.0034,1410.42,3240,63.95,22.2202,26.2179,26.2548

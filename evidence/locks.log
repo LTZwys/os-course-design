@@ -1,0 +1,39 @@
+[ 1420.756860] oslocks 3 done snapshot=199469
+[ 1420.756870] oslocks 2 done snapshot=204295
+[ 1420.756905] oslocks 0 done snapshot=220678
+[ 1420.756953] oslocks 1 done snapshot=242563
+[ 1420.756959] oslocks mode=0 final=242563 expected=800000
+[ 1420.915191] oslocks 3 done snapshot=627563
+[ 1420.925210] oslocks 1 done snapshot=756850
+[ 1420.925642] oslocks 0 done snapshot=763641
+[ 1420.926102] oslocks 2 done snapshot=800000
+[ 1420.926106] oslocks mode=1 final=800000 expected=800000
+  20302 D    run.cold                         oslock0
+  20303 D    run.cold                         oslock1
+  20304 D    run.cold                         oslock2
+  20305 D    msleep                           oslock3
+  20302 D    run.cold                         oslock0
+  20303 D    run.cold                         oslock1
+  20304 D    run.cold                         oslock2
+  20305 D    msleep                           oslock3
+  20302 D    run.cold                         oslock0
+  20303 D    run.cold                         oslock1
+  20304 D    run.cold                         oslock2
+  20305 D    msleep                           oslock3
+[ 1421.074315] oslocks 3 尝试获取锁
+[ 1421.074315] oslocks 0 尝试获取锁
+[ 1421.074319] oslocks 3 已获取锁，正在访问设备…
+[ 1421.074334] oslocks 1 尝试获取锁
+[ 1421.074349] oslocks 2 尝试获取锁
+[ 1422.078977] oslocks 3 即将释放锁 count=1
+[ 1422.079028] oslocks 3 done snapshot=1
+[ 1422.079061] oslocks 0 已获取锁，正在访问设备…
+[ 1423.103076] oslocks 0 即将释放锁 count=2
+[ 1423.103109] oslocks 0 done snapshot=2
+[ 1423.103131] oslocks 1 已获取锁，正在访问设备…
+[ 1424.126886] oslocks 1 即将释放锁 count=3
+[ 1424.126955] oslocks 1 done snapshot=3
+[ 1424.126987] oslocks 2 已获取锁，正在访问设备…
+[ 1425.150782] oslocks 2 即将释放锁 count=4
+[ 1425.150788] oslocks 2 done snapshot=4
+[ 1425.150789] oslocks mode=2 final=4 expected=4

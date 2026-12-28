@@ -1,0 +1,17 @@
+*.zip
+*.bundle
+*.ko
+*.o
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+.tmp_versions/
+__pycache__/
+task2/bench
+task2/loader
+task2/vmlinux.h
+task2/slice.skel.h
+results/
+*.tmp

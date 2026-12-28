@@ -1,0 +1,11 @@
+MemAvailable:    6107604 kB
+VmallocUsed:       38696 kB
+MemAvailable:    5773980 kB
+VmallocUsed:      367188 kB
+source acf11ef18f415ce3a95b4da2db8427015dd44749e835b605c8ae1e7a61653083
+device acf11ef18f415ce3a95b4da2db8427015dd44749e835b605c8ae1e7a61653083
+PASS 256 MiB, last sector, EOF
+MemAvailable:    5771196 kB
+VmallocUsed:      367220 kB
+MemAvailable:    6098036 kB
+VmallocUsed:       38908 kB
