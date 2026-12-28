@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>锁依赖实验 · OS Lab</title>
+<style>
+body{background:#f3f5f8;color:#162b45;font:16px/1.6 system-ui;margin:4vw auto;padding:0 4vw;max-width:1040px}
+section{background:white;border:1px solid #dce4ec;border-radius:14px;padding:20px;margin:18px 0;overflow:auto}
+h1,h2,p{margin:4px 0 10px}small{color:#546880}table{border-collapse:collapse;width:100%;text-align:center;font-variant-numeric:tabular-nums}
+th,td{padding:8px;border-bottom:1px solid #e4eaf0}td:nth-child(3),td:nth-child(5){color:#007560;background:#edf9f6}
+select,button{padding:7px;font:inherit;color:inherit;background:white;border:1px solid #b5c6da;border-radius:6px;margin:4px}
+input{width:65%;vertical-align:middle}svg{width:100%;min-width:560px}pre{margin:6px 0;color:#385574}
+</style>
+<small>OS LAB　/　LOCK CHAINS</small><h1>锁依赖与调度</h1>
+<section><h2>H 等锁时间 · 中位数（ms）</h2>
+<table><thead><tr><th>锁数</th><th>实时 · 普通锁</th><th>实时 · PI</th><th>EXT · 全局 FIFO</th><th>EXT · 依赖感知</th></tr></thead><tbody id="rows"></tbody></table>
+<p id="summary"></p><small>每组只与同一调度类的基线比较。H 的计时包含发出请求、唤醒干扰线程、阻塞和返回后的记录开销。闭环测试单独运行。</small></section>
+<section><h2>逐步回放</h2>
+<label>锁数 <select id="depth"></select></label>
+<label>模式 <select id="mode"></select></label>
+<label>轮次 <select id="trial"></select></label>
+<p id="info"></p>
+<svg viewBox="0 0 850 235" id="graph" role="img" aria-label="等待与持有关系"></svg>
+<small>蓝色表示线程请求锁，绿色表示锁归属线程，橙框标记 H 依赖链的调度候选，红色虚线表示被拒绝的请求。</small>
+<p><button id="back">上一步</button><input type="range" min="0" id="step" aria-label="事件序号"><button id="next">下一步</button></p>
+<strong id="status"></strong>
+<pre id="trace"></pre>
+</section>
+<script>
+const [summary,samples]=__DATA__;
+const $=id=>document.getElementById(id);
+const labels={plain:'实时普通锁',pi:'实时优先级继承',fifo:'EXT 全局 FIFO',aware:'EXT 依赖感知',cycle:'闭环预检'};
+$('rows').innerHTML=summary.map(s=>'<tr>'+Object.values(s).map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('');
+$('summary').textContent=samples.length+' 组验证通过，拒绝闭环 '+samples.reduce((a,s)=>a+s.rejected,0)+' 次。';
+for(const id of ['depth','mode','trial']){
+ for(const key of new Set(samples.map(s=>s[id]))) $(id).add(new Option(labels[key]||key,key));
+ $(id).onchange=select;
+}
+let sample;
+function select(){
+ sample=samples.find(s=>['depth','mode','trial'].every(k=>s[k]==$(k).value));
+ $('step').max=sample.frames.length-1;
+ $('step').value=sample.frames.findIndex(f=>f[1]=='reject'||f[4]==0);
+ $('info').textContent=sample.mode=='cycle'?'返回 EDEADLK，随后逐层释放全部锁':
+ 'H 等待 '+sample.wait_ms+' ms　PI 事件 '+sample.pi_events+'　优先入队 '+sample.boosts+'　限额回退 '+sample.fallback;
+ draw();
+}
+function draw(){
+ const s=sample,d=s.depth,j=+$('step').value,[ms,op,i,k,tip,owners,waits]=s.frames[j];
+ const x=t=>65+t*720/d, name=t=>t==d?'H':'T'+t;
+ let svg='';
+ function arrow(a,b,c,e,color,dash=false){
+   const angle=Math.atan2(e-b,c-a), u=Math.cos(angle),v=Math.sin(angle);
+   svg+='<path d="M'+a+' '+b+' L'+c+' '+e+'" stroke="'+color+'" stroke-width="3" '+(dash?'stroke-dasharray="6 4"':'')+'/>';
+   svg+='<polygon fill="'+color+'" points="'+c+','+e+' '+(c-11*u+6*v)+','+(e-11*v-6*u)+' '+(c-11*u-6*v)+','+(e-11*v+6*u)+'"/>';
+ }
+ for(const [l,t] of Object.entries(owners)) arrow(x(+l),165,x(t),76,'#09836b');
+ for(const [t,l] of Object.entries(waits)) arrow(x(+t),76,x(l),165,'#3472c6');
+ if(op=='reject') arrow(x(i),76,x(k),165,'#c83748',true);
+ function node(a,b,text,hot,fill){
+   svg+='<rect x="'+(a-49)+'" y="'+(b-24)+'" width="98" height="48" rx="10" fill="'+fill+'" stroke="'+(hot?'#e89013':'#bfd0dd')+'" stroke-width="3"/><text text-anchor="middle" x="'+a+'" y="'+(b+6)+'">'+text+'</text>';
+ }
+ for(let t=0;t<d;t++)node(x(t),190,'R'+t,false,'#e4f6ef');
+ for(let t=0;t<Math.min(d+1,s.ids.length);t++)node(x(t),50,name(t),t==tip,'#edf4ff');
+ $('graph').innerHTML=svg;
+ $('status').textContent=(j+1)+' / '+s.frames.length+'　+'+ms+' ms　'+name(i)+' '+({got:'取得',wait:'等待',release:'释放',reject:'被拒绝请求'})[op]+' R'+k;
+ $('trace').textContent='内核优先级变化（数值越小越优先）\n'+(s.changes.filter(c=>c[0]<=ms).map(([ts,t,a,b])=>'+'+ts+' ms  '+name(t)+'  '+a+' → '+b).join('\n')||'截至此步无记录');
+}
+$('step').oninput=draw;
+$('next').onclick=()=>{$('step').stepUp();draw()};
+$('back').onclick=()=>{$('step').stepDown();draw()};
+$('mode').value='pi';select();
+</script></html>

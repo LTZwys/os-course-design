@@ -25,3 +25,6 @@ results/
 /pi/watch.skel.h
 /pi/vmlinux.h
 /pi/trial
+/chain/experiment
+/chain/vmlinux.h
+/chain/*.skel.h

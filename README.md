@@ -1,11 +1,13 @@
-# 操作系统课程设计 · 六题与优先级反转实验 v2.1.0
+# 操作系统课程设计 · 六题与多级锁依赖实验 v3.0.0
+
+运行 `bash oslab.sh chain quick` 演示三把锁的五种模式，或用 `bash oslab.sh chain full` 完成 100 组测试。见 [多级锁依赖、闭环预检与 sched_ext 策略](chain/README.md)。实验独立启动，保留原六题和单锁对照入口。
 
 在新版本目录运行 `bash oslab.sh pi quick` 或 `bash oslab.sh pi full`。见 [锁竞争实验与追踪说明](pi/README.md)。此实验独立运行，不进入原六题的 quick / full，原调度算法未变。
 
-在 Ubuntu 26.04 虚拟机内以普通用户运行。当前部署位置为 `~/os-v2`。旧的 `~/os246` 和 `~/os246-integrated` 仍可独立使用。
+在 Ubuntu 26.04 虚拟机内以普通用户运行。旧版目录仍可独立使用。
 
 ```bash
-cd ~/os-v2
+cd ~/os-v3.0.0
 bash oslab.sh check
 bash oslab.sh
 ```

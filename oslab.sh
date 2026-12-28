@@ -9,18 +9,20 @@ if [[ $mode == menu ]]; then
       '4  锁竞争      5  SFS 镜像    6  内存盘校验' \
       '7  快速演示    8  完整测试    9  联合实验' \
       'p  优先级反转与继承实验（快速）' \
+      'd  多级锁依赖与调度实验（快速）' \
       'c  环境检查    0  退出'
     read -rp '选择 > ' mode
 fi
 case "$mode" in
     0) exit 0 ;;
     p|pi) exec bash pi/demo.sh "${2:-quick}" ;;
+    d|chain) exec bash chain/demo.sh "${2:-quick}" ;;
     check|c) tasks="1 2 3 4 5 6"; mode=check ;;
     1|2|3|4|5|6) tasks=$mode ;;
     quick|7) tasks="1 2 3 4 5 6"; mode=quick ;;
     full|8) tasks="1 2 3 4 5 6"; mode=full ;;
     joint|9) tasks="1 2 3 4 5 6"; mode=joint ;;
-    *) echo '用法：bash oslab.sh [check|1..6|quick|full|joint|pi [quick|full]]'; exit 2 ;;
+    *) echo '用法：bash oslab.sh [check|1..6|quick|full|joint|pi|chain] [quick|full]'; exit 2 ;;
 esac
 
 mkdir -p results

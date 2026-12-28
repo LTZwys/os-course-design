@@ -4,7 +4,10 @@
 #include "event.h"
 char LICENSE[] SEC("license") = "GPL";
 
-const volatile int ids[3] = {};
+#ifndef WATCH_COUNT
+#define WATCH_COUNT 3
+#endif
+const volatile int ids[WATCH_COUNT] = {};
 unsigned int lost;
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -13,7 +16,11 @@ struct {
 
 static __always_inline int ours(int tid)
 {
-    return tid == ids[0] || tid == ids[1] || tid == ids[2];
+    if (tid <= 0) return 0;
+#pragma unroll
+    for (int i = 0; i < WATCH_COUNT; i++)
+        if (tid == ids[i]) return 1;
+    return 0;
 }
 
 static __always_inline int record(int kind, int tid, int other, int before, int after)
