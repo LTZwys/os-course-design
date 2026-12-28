@@ -11,6 +11,7 @@ modules:
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/task4 modules
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/task6 modules
 clean:
+	$(MAKE) -C pi clean
 	$(MAKE) -C task1 clean
 	$(MAKE) -C task3 clean
 	$(MAKE) -C task5 clean

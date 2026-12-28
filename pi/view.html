@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>优先级反转与继承 · 调度实验</title>
+<style>
+*{box-sizing:border-box}body{background:#f5f6f3;color:#142b3d;font:16px/1.65 system-ui;margin:0}
+main{max-width:1150px;margin:auto;padding:36px 4%}h1{font-size:clamp(26px,4vw,42px);margin:4px 0}h2{font-size:21px;margin:0 0 10px}
+small,p{color:#455d6a}section{background:white;padding:24px;margin:20px 0;border:1px solid #dde4df;border-radius:12px}
+select{padding:7px 12px;border:1px solid #a2b4bb;border-radius:6px;margin:4px 18px 4px 4px;font:inherit}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;white-space:nowrap}
+td,th{padding:7px 9px;text-align:right;border-bottom:1px solid #e9eeee}td:first-child,th:first-child{text-align:left}
+tr.active{background:#e3f5f0}svg{display:block;width:100%;min-width:620px}text{font:14px system-ui;fill:#233d4a}
+.scroll{overflow:auto}summary{cursor:pointer;color:#17665e}b{font-variant-numeric:tabular-nums}
+#graph{display:flex;flex-wrap:wrap;gap:10px;align-items:center}#graph b{padding:7px 14px;border-radius:5px;background:#e8eff6}
+#graph b:last-child{background:#fff0dd}a{color:#12635e}
+</style>
+<main>
+<small>OS 课程设计　/　02 调度 × 04 互斥锁　/　SCHED_FIFO</small>
+<h1>谁让高优先级线程等得更久？</h1>
+<p id="intro"></p>
+<section>
+<h2>干扰强度与等锁耗时</h2>
+<div class="scroll"><table><thead><tr><th>M 的 CPU 预算</th><th>普通锁中位数</th><th>PI 锁中位数</th><th>等待缩短比例</th></tr></thead><tbody id="groups"></tbody></table></div>
+<p><label>干扰 <select id="load"></select></label><label>轮次 <select id="round"></select></label></p>
+<div id="graph"></div>
+<p>用户态实时优先级越大越优先。两组中 H 都等待 L。只有 L 的有效优先级改变，M 不申请 R。</p>
+</section>
+<section>
+<h2>同一刻度下的线程时间轴</h2>
+<small>以 H 请求锁为 0 ms。蓝色为 H 等待区间，绿色为 L 运行，橙色为 M 运行。悬停查看时刻。</small>
+<div class="scroll" id="timeline"></div>
+<div id="explain"></div>
+<div class="scroll"><table><thead><tr><th>等待区间分解 · ms</th><th>L</th><th>M</th><th>H</th><th>其他</th><th>总计</th><th>唤醒到调入 · μs</th></tr></thead><tbody id="split"></tbody></table></div>
+<p>分解依据 sched_switch，表示线程被调度在 CPU 上的墙钟区间，包含中断和虚拟机暂停等影响。唤醒延迟是总等待的一部分。</p>
+<details><summary>查看本轮 eBPF 原始事件</summary><div class="scroll"><table><thead><tr><th>组别</th><th>相对 ms</th><th>事件</th><th>线程</th><th>内核优先级</th><th>CPU</th></tr></thead><tbody id="events"></tbody></table></div></details>
+</section>
+<p>每轮 L 持锁计算 20 ms 线程 CPU 时间。0 ms 组仍有唤醒 M 的固定成本。原始数据见 <a href="events.json">JSON</a> 和 <a href="trials.csv">CSV</a>。</p>
+</main>
+<script>
+const {data,summary}=/*DATA*/null;
+const el=id=>document.getElementById(id),fmt=n=>n.toFixed(3),label=['普通锁','PI 锁'];
+const rounds=[...new Set(data.map(d=>d.row.trial))].sort((a,b)=>a-b);
+el('intro').textContent='每组 '+rounds.length+' 轮，共 '+data.length+' 次观测。'+(rounds.length===1?'本次仅为快速演示。':'表中按协议分别取中位数，下面可逐轮核对。');
+for(const r of rounds)el('round').add(new Option(r,r));
+for(const [m] of summary)el('load').add(new Option(m+' ms',m));
+el('load').value=summary.some(x=>x[0]===100)?100:summary[0][0];
+function render(){
+ const load=+el('load').value,round=+el('round').value;
+ el('groups').innerHTML=summary.map(([m,a,b,p])=>'<tr class="'+(m===load?'active':'')+'"><td>'+m+' ms</td><td>'+fmt(a)+' ms</td><td>'+fmt(b)+' ms</td><td>'+p.toFixed(2)+'%</td></tr>').join('');
+ const pair=['plain','pi'].map(mode=>data.find(x=>x.row.mode===mode&&x.row.load_ms===load&&x.row.trial===round));
+ el('graph').innerHTML=pair.map((d,i)=>{
+   const [l,m,h]=d.tids;
+   const boost=d.changes.length ? ' → '+(99-d.changes[0][2]) : '';
+   return '<div style="width:100%;line-height:2.8">'+label[i]+' · CPU '+d.cpu+'　<b>H '+h+' · 30</b> 等待 → <b>锁 R</b> 持有者 → <b>L '+l+' · 10'+boost+'</b>　<b>M '+m+' · 20</b>　阻塞至唤醒 '+fmt(d.wake-d.blocked)+' ms</div>';
+ }).join('');
+ const end=Math.max(...pair.flatMap(x=>[x.row.wait_ms,x.medium[1],x.segments.at(-1)[2]]));
+ const scale=790/end,px=t=>135+Math.max(0,t)*scale;
+ let svg='<svg viewBox="0 0 950 330" role="img" aria-label="两组锁的等待与 CPU 执行时间轴">';
+ for(let i=0;i<=5;i++){
+   const t=end*i/5,x=px(t);
+   svg+='<path d="M'+x+' 29 v286" stroke="#dce5e8"/><text x="'+x+'" y="18" text-anchor="middle">'+t.toFixed(1)+'</text>';
+ }
+ let split='',events='';
+ pair.forEach((d,i)=>{
+   const y=50+145*i,r=d.row;
+   const rect=(a,b,line,color,name)=>'<rect rx="2" x="'+px(a)+'" y="'+(y+line*29)+'" width="'+Math.max(.2,px(b)-px(a))+'" height="19" fill="'+color+'"><title>'+name+' '+fmt(a)+' → '+fmt(b)+' ms</title></rect>';
+   svg+='<text x="8" y="'+(y-7)+'">'+label[i]+' · '+fmt(r.wait_ms)+' ms</text>';
+   ['H 等锁','L 运行','M 运行'].forEach((name,j)=>svg+='<text x="9" y="'+(y+j*29+15)+'">'+name+'</text>');
+   svg+=rect(0,r.wait_ms,0,'#406bab','H 等锁');
+   for(const [who,a,b] of d.segments)if(b>0&&['L','M'].includes(who))svg+=rect(a,b,who==='L'?1:2,who==='L'?'#008375':'#d68730',who);
+   const x=px(r.wait_ms);
+   svg+='<path d="M'+x+' '+y+' v80" stroke="#253753" stroke-dasharray="3 3"/>';
+   split+='<tr><td>'+label[i]+'</td>'+[r.low_ms,r.medium_ms,r.high_ms,r.other_ms,r.wait_ms,r.wake_to_run_us].map(v=>'<td>'+fmt(v)+'</td>').join('')+'</tr>';
+   for(const [t,k,a,b,p,q,c] of d.events)events+='<tr><td>'+label[i]+'</td><td>'+t.toFixed(6)+'</td><td>'+k+'</td><td>'+a+(k==='switch'?' → '+b:'')+'</td><td>'+p+' → '+q+'</td><td>'+c+'</td></tr>';
+ });
+ el('timeline').innerHTML=svg+'</svg>';el('events').innerHTML=events;el('split').innerHTML=split;
+ el('explain').innerHTML='<p>在 H 等锁期间，M 占用的调度时间从 <b>'+fmt(pair[0].row.medium_ms)+' ms</b> 变为 <b>'+fmt(pair[1].row.medium_ms)+' ms</b>。PI 组 L 的内核优先级变化为 '+pair[1].changes.map(([t,a,b])=>fmt(t)+' ms 时 '+a+' → '+b).join('，')+'。内核数值越小，优先级越高。</p>';
+}
+el('round').onchange=el('load').onchange=render;render();
+</script></html>
