@@ -22,6 +22,7 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/mm.h>
+#include <linux/slab.h>
 #include <linux/swap.h>
 #include <linux/vmstat.h>
 
@@ -39,7 +40,7 @@ extern long si_mem_available(void);
 static int memstat_show(struct seq_file *m, void *v)
 {
 	struct sysinfo si;
-	unsigned long events[NR_VM_EVENT_ITEMS];
+	unsigned long *events;
 	unsigned long total_kb, free_kb, avail_kb;
 	unsigned long slab_pages;
 
@@ -57,7 +58,8 @@ static int memstat_show(struct seq_file *m, void *v)
 	 * all_vm_events() 是内核导出的聚合接口 (遍历所有在线 CPU 累加),
 	 * 结果是近似值, 但对实验观察足够。
 	 */
-	memset(events, 0, sizeof(events));
+	events = kcalloc(NR_VM_EVENT_ITEMS, sizeof(*events), GFP_KERNEL);
+	if (!events) return -ENOMEM;
 	all_vm_events(events);
 
 	/* 按页读取，与内核 /proc/meminfo 一致 */
@@ -105,6 +107,7 @@ static int memstat_show(struct seq_file *m, void *v)
 	seq_printf(m, "  page_size     : %10lu B\n", PAGE_SIZE);
 	seq_printf(m, "  nr_cpus       : %10u\n", num_online_cpus());
 
+	kfree(events);
 	return 0;
 }
 

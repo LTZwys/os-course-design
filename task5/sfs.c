@@ -67,6 +67,7 @@
 
 /* ================= 常量定义 ================= */
 #define SFS_MAGIC        0x53465331u	/* "SFS1" */
+#undef BLOCK_SIZE
 #define BLOCK_SIZE       4096
 #define TOTAL_BLOCKS     4096		/* 镜像大小 16 MB */
 #define INODE_COUNT      128

@@ -169,7 +169,10 @@ int main(int argc, char **argv)
 		alarm(1);
 
 		/* 阻塞读: 缓冲区为空时由驱动挂起本进程 */
-		n = read(fd, buf, sizeof(buf));
+		size_t want = sizeof(buf);
+		if (max_bytes > 0 && max_bytes - total < (long)want)
+			want = (size_t)(max_bytes - total);
+		n = read(fd, buf, want);
 
 		if (n > 0) {
 			total += n;

@@ -66,7 +66,7 @@ test: all
 	bash run_test.sh
 
 bench-run: all
-	bash run_bench.sh
+	bash run_test.sh
 
 clean:
 	rm -f $(USER_BINS)

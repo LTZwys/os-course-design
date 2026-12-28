@@ -19,7 +19,7 @@ test: sfs
 
 clean:
 	rm -f sfs
-	rm -rf results
+
 
 help:
 	@echo "make        编译 sfs"

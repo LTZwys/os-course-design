@@ -101,7 +101,7 @@ static void report(const char *tag, struct proc_stat *base)
 	double t = now_sec();
 
 	read_proc_stat(&cur);
-	printf(">>> [%s] t=%.2fs  VmRSS=%ld kB (%+.ld kB)  "
+	printf(">>> [%s] t=%.2fs  VmRSS=%ld kB (%+ld kB)  "
 	       "本进程 minflt=%ld (+%ld) majflt=%ld (+%ld)\n",
 	       tag, t, cur.rss_kb, cur.rss_kb - base->rss_kb,
 	       cur.minflt, cur.minflt - base->minflt,
