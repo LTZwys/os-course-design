@@ -28,3 +28,9 @@ results/
 /chain/experiment
 /chain/vmlinux.h
 /chain/*.skel.h
+# ---- 题目1 扩展 (进程归因 + eBPF 缺页直方图) 的生成物 ----
+/task1/procstat
+/task1/pfhist
+/task1/vmlinux.h
+/task1/pfhist.bpf.o
+/task1/pfhist.bpf.skel.h
