@@ -1,51 +1,54 @@
-# 操作系统课程设计 · 六题与多级锁依赖实验 v3.0.0
+# Linux 操作系统课程设计 · v3.1.0
 
-第 1、3 题扩展可用 `bash tests/extensions.sh` 单独验证。见 [进程内存与缺页统计](task1/扩展功能说明.md) 和 [管道容量与唤醒水位](task3/扩展功能说明.md)。请在空闲实验虚拟机上运行。
+在一台 Ubuntu 虚拟机上运行六个独立实验和四项联合实验，观察内存、调度、通信、锁、文件系统和块设备如何协作。
 
-运行 `bash oslab.sh chain quick` 演示三把锁的五种模式，或用 `bash oslab.sh chain full` 完成 100 组测试。见 [多级锁依赖、闭环预检与 sched_ext 策略](chain/README.md)。实验独立启动，保留原六题和单锁对照入口。
+**本版新增**进程内存排行、缺页处理延迟直方图、管道在线调容和双向唤醒水位。通过 eBPF 分别记录驱动通知之外的读者唤醒与调度切入。保留 v3.0.0 的单锁和多级锁实验。
 
-在新版本目录运行 `bash oslab.sh pi quick` 或 `bash oslab.sh pi full`。见 [锁竞争实验与追踪说明](pi/README.md)。此实验独立运行，不进入原六题的 quick / full，原调度算法未变。
+[下载 v3.1.0](https://github.com/LTZwys/os-course-design/releases/tag/v3.1.0) · [版本变更](CHANGELOG.md) · [技术方案](技术方案与实现说明.md) · [验收记录](六题实现与验收.md)
 
-在 Ubuntu 26.04 虚拟机内以普通用户运行。旧版目录仍可独立使用。
+## 快速开始
 
-```bash
-cd ~/os-v3.0.0
-bash oslab.sh check
-bash oslab.sh
-```
+已验证 Ubuntu 26.04 x86-64、内核 `7.0.0-56-generic`。建议至少 2 个可用 vCPU、2 GiB 空闲内存。需要与运行内核匹配的头文件、可用的 bpftool、BTF、tracefs、sched_ext，以及允许加载实验模块的签名策略。
 
-| 命令 | 行为 |
-|---|---|
-| `bash oslab.sh 1` 至 `bash oslab.sh 6` | 单项构建和测试。第 5 题镜像测试无需 sudo |
-| `bash oslab.sh quick` | 六题及四项联调，调度每组一轮，混合负载 2 秒 |
-| `bash oslab.sh full` | 正式验收，调度每组五轮，混合负载 10 秒，内存申请 512 MiB |
-| `bash oslab.sh joint` | 只做四项联合实验，重新构建依赖 |
-| `bash tests/guards.sh` | 完成构建后单独检查异常输入、并发运行和已有设备保护 |
-
-运行结果按日期、模式和随机后缀分目录保存在 results/。浏览器打开该轮 index.html 查看汇总，scheduler/report.html 查看调度图表。快速和完整模式可用 `python3 verify_results.py 结果目录` 复核，保留原有目录名以识别轮次。脚本按需调用 sudo，若已存在同名模块、盘或调度器，请先确认占用方，避免直接卸载。不要并行运行旧版入口和六题入口。
-
-## 构建与协作
-
-仅支持本次验证过的 x86-64 Ubuntu 环境，建议至少两个可用 vCPU 和 2 GiB 空闲内存。确认 bpftool 可用、内核提供 BTF 和 sched_ext，加载模块须符合虚拟机签名策略。生成文件与运行内核相关，跨虚拟机请重新构建。
+在空闲实验虚拟机中使用普通用户，脚本按需调用 sudo。若已下载源码包，解压进入项目根目录后从依赖安装步骤开始。
 
 ```bash
+git clone --branch v3.1.0 --depth 1 https://github.com/LTZwys/os-course-design.git os-v3.1.0
+cd os-v3.1.0
 sudo apt install build-essential clang libbpf-dev libelf-dev zlib1g-dev linux-headers-$(uname -r) python3
 bpftool version
-make clean && make
+bash oslab.sh check
+bash oslab.sh quick
 ```
 
-- 合作者的内存统计、字符设备管道和 SFS 分别位于 task1、task3、task5。v1.2.0 保存导入时的源码，不包含对方预编译文件和旧日志。
-- task2、task4、task6 延续我方实现。task2 与 v1.1.0 保持一致。os246.sh 保留三题旧入口，六题使用 oslab.sh。
-- v1.3.0 为独立模块构建基线，v2.0.0 为六题发布版。用 `git clone OS-v2.0.0.bundle os-v2` 恢复离线仓库。evidence/ 为旧版三题历史数据，六题实测见独立的 v2-evidence.zip。
-- 实测版本、限制、代码分工和复现步骤见 [六题实现与验收](六题实现与验收.md)。[原三题说明](技术方案与实现说明.md) 仅记录 v1 阶段。
+若找不到 bpftool，请先安装与虚拟机内核匹配的 Linux 工具包。切换内核后要重新构建。实验期间不要并行运行其他入口、占用同名设备或加载其他 sched_ext 策略。RAM 盘卸载后数据会丢失。
 
-## 第 1、3、5 题
+## 从哪里开始
+
+| 目标 | 命令 | 范围 |
+|---|---|---|
+| 选择单题 | `bash oslab.sh` | 也可用 `bash oslab.sh 1`，将编号换为 1 至 6 |
+| 快速演示 | `bash oslab.sh quick` | 六题和四项联调，调度每组一轮 |
+| 完整验收 | `bash oslab.sh full` | 六题和四项联调，调度每组五轮，混合负载 10 秒 |
+| 只做联调 | `bash oslab.sh joint` | 1+6 内存、5+6 存储、3+4 阻塞、2+3 通信调度 |
+| **本版专项测试** | `bash tests/extensions.sh` | [内存归因和缺页采样](task1/扩展功能说明.md)、[管道与调度事件](task3/扩展功能说明.md) |
+| 单锁实验 | `bash oslab.sh pi quick` | [优先级反转与继承](pi/README.md)，可换为 full |
+| 多级锁实验 | `bash oslab.sh chain quick` | [锁链、闭环预检与调度策略](chain/README.md)，full 跑 100 组 |
+| 资源保护 | `bash tests/guards.sh` | 六题构建后运行，检查异常输入、并发启动与已有设备保护 |
+
+**六题 full 不包含专项、单锁、多级锁或资源保护测试**，请根据验收目标分别执行。六题快速与完整测试会打印本轮目录，打开其中的 `index.html` 查看汇总，`scheduler/report.html` 查看调度图表。将目录原名传给 `python3 verify_results.py 结果目录` 复核。专项测试在终端输出，成功标志为 `PASS extensions`。
+
+## 单题演示
+
+以下手动命令需先构建相应模块和工具。项目根目录的 `make` 可构建六题基础程序，扩展测试会自行构建额外依赖。旧入口 `os246.sh` 仅用于第 2、4、6 题。
+
+### 第 1、3、5 题
 
 1. 第 1 题输出五阶段 RSS、缺页变化、连续采样和 Slab 双路径校验，见 memory.csv 与 task1.log。交换区从 /proc/meminfo 获取。
 2. 第 3 题 reader 的数据走标准输出，诊断走标准错误。两个 kpipe 设备分别承载往返方向。脚本验证空读、满写、回绕内容和原生 pipe 对照。
 3. 第 5 题手动演示可执行 `task5/sfs format demo.img`，再用 `echo hello | task5/sfs write demo.img hello` 和 `task5/sfs cat demo.img hello`。镜像必须为新路径。设备模式只接受 /dev/osram0，使用前 16 MiB。推荐使用 joint 模式自动创建、验证和释放。
 
-## 第 2 题
+### 第 2 题
 
 ```bash
 sudo python3 task2/run.py --rounds 5 --seconds 10 --out trial
@@ -57,7 +60,7 @@ cat /sys/kernel/sched_ext/state
 
 用浏览器打开 trial/report.html。每个 JSON 包含各进程耗时、CPU 占比、上下文切换、校验值及排序后的唤醒延迟，单位为 ns。log 给出三档预算的分配次数、略过的样本、有效样本和存储错误。summary.csv 保存每轮结果，median.csv 保存中位数。固定工作量场景不使用 seconds 参数。混合场景每组持续 seconds 秒。测试期间避免同时编译、运行其他基准或让虚拟机休眠。
 
-## 第 4 题
+### 第 4 题
 
 ```bash
 sudo bash task4/test.sh
@@ -71,7 +74,7 @@ for i in {1..8}; do sudo ps -eLo pid,stat,wchan:32,comm | grep oslock; sleep 0.5
 sudo rmmod oslocks
 ```
 
-## 第 6 题
+### 第 6 题
 
 ```bash
 sudo bash task6/test.sh
