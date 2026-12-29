@@ -58,6 +58,7 @@ struct pf_stat {
 	__u64 major_count;		/* 主缺页次数 */
 	__u64 major_total_ns;		/* 主缺页累计耗时 */
 	__u64 error_count;		/* 处理失败的次数 (OOM/SIGBUS) */
+	__u64 retries;
 	__u64 dropped;			/* 因 start_map 查不到而丢弃的样本 */
 };
 
@@ -105,7 +106,6 @@ static __always_inline __u32 log2_bucket(__u64 ns)
 	__u32 b = 0;
 	__u64 v = ns;
 
-#pragma unroll
 	for (int i = 0; i < 63; i++) {
 		if (v <= 1)
 			break;
@@ -178,6 +178,18 @@ int BPF_PROG(pf_exit, struct vm_area_struct *vma, unsigned long address,
 	delta = now - *start_ts;
 	bpf_map_delete_elem(&start_map, &tid);
 
+	st = bpf_map_lookup_elem(&stat_map, &zero);
+	if (!st)
+		return 0;
+	if (is_error(ret)) {
+		__sync_fetch_and_add(&st->error_count, 1);
+		return 0;
+	}
+	if (ret & VM_FAULT_RETRY) {
+		__sync_fetch_and_add(&st->retries, 1);
+		return 0;
+	}
+
 	/* 返回值里的 VM_FAULT_MAJOR 表示主缺页 (需要读磁盘/交换区) */
 	major = (ret & VM_FAULT_MAJOR) ? 1 : 0;
 
@@ -188,19 +200,14 @@ int BPF_PROG(pf_exit, struct vm_area_struct *vma, unsigned long address,
 	if (cnt)
 		__sync_fetch_and_add(cnt, 1);
 
-	/* 全局聚合 */
-	st = bpf_map_lookup_elem(&stat_map, &zero);
-	if (!st)
-		return 0;
-
+	/* 有效样本 */
 	__sync_fetch_and_add(&st->count, 1);
 	__sync_fetch_and_add(&st->total_ns, delta);
 	if (major) {
 		__sync_fetch_and_add(&st->major_count, 1);
 		__sync_fetch_and_add(&st->major_total_ns, delta);
 	}
-	if (is_error(ret))
-		__sync_fetch_and_add(&st->error_count, 1);
+
 
 	/* 最大值更新: 先读后比较, 竞态下可能丢掉个别峰值, 对统计无实质影响 */
 	if (delta > st->max_ns)

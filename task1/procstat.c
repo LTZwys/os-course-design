@@ -21,7 +21,7 @@
  *   VmSize  虚拟地址空间大小 (含未分配物理页的部分, 不可用于判断占用)
  *   VmRSS   驻留物理内存 (Resident Set Size) —— 判断占用的主要依据
  *   VmSwap  被换出到 swap 的内存
- *   RssAnon 匿名页 (堆/栈/私有映射, 不可回收)
+ *   RssAnon 匿名页 (堆/栈/私有映射, 有交换空间时可换出)
  *   RssFile 文件页 (页缓存, 可回收)
  *   RssShmem 共享内存页
  *
@@ -236,27 +236,22 @@ static int scan_procs(struct pstat *arr, int max)
 	return n;
 }
 
-/*
- * 判断是否内核线程。
- *
- * 内核线程没有用户地址空间: status 里没有 VmRSS 行, read_pstat 已经跳过了它们。
- * 所以这里反过来处理: -k 模式需要单独扫一遍, 把"没有 VmRSS 但进程存在"
- * 的那些也收进来。判定依据是 /proc/<pid>/cmdline 为空 (内核线程无命令行)。
- */
+/* Empty cmdline is ambiguous (e.g. zombies). Use the kernel's flag. */
 static int is_kernel_thread(pid_t pid)
 {
-	char path[64];
+	char path[64], line[512];
+	int flag = 0;
 	FILE *fp;
-	int empty;
 
-	snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+	snprintf(path, sizeof(path), STATUS_PATH_FMT, pid);
 	fp = fopen(path, "r");
 	if (!fp)
 		return 0;
-
-	empty = (fgetc(fp) == EOF);
+	while (fgets(line, sizeof(line), fp))
+		if (sscanf(line, "Kthread: %d", &flag) == 1)
+			break;
 	fclose(fp);
-	return empty;
+	return flag == 1;
 }
 
 /* 采集内核线程 (它们没有 VmRSS, 只记录 pid/comm/线程数) */
@@ -330,16 +325,16 @@ static void print_human(struct pstat *arr, int n, int shown)
 	printf("  RSS 合计    : %12lu kB (%8.1f MB)\n", sum_rss, sum_rss / 1024.0);
 	printf("  Swap 合计   : %12lu kB (%8.1f MB)\n", sum_swap, sum_swap / 1024.0);
 	if (sum_anon || sum_file) {
-		printf("  匿名页合计  : %12lu kB (%8.1f MB)  不可回收\n",
+		printf("  匿名页合计  : %12lu kB (%8.1f MB)  有交换空间时可换出\n",
 		       sum_anon, sum_anon / 1024.0);
-		printf("  文件页合计  : %12lu kB (%8.1f MB)  可回收(页缓存)\n",
+		printf("  文件页合计  : %12lu kB (%8.1f MB)  干净页通常可回收\n",
 		       sum_file, sum_file / 1024.0);
 	}
 	printf("\n说明:\n");
 	printf("  VmRSS   = 驻留物理内存, 判断进程占用以此为准\n");
-	printf("  RssAnon = 匿名页(堆/栈/私有映射), 内存紧张时无法回收\n");
-	printf("  RssFile = 文件页(页缓存), 内存紧张时内核可回收\n");
-	printf("  进程 RSS 之和通常小于系统已用内存: 内核 Slab/页表/缓冲区不归属任何进程\n");
+	printf("  RssAnon = 匿名页(堆/栈/私有映射), 可能换出\n");
+	printf("  RssFile = 文件页(页缓存), 脏页通常需要先回写\n");
+	printf("  共享页可能重复计数，RSS 合计不等于系统实际物理占用\n");
 }
 
 static void print_csv(struct pstat *arr, int shown)
@@ -352,8 +347,14 @@ static void print_csv(struct pstat *arr, int shown)
 	for (i = 0; i < shown; i++) {
 		struct pstat *p = &arr[i];
 
-		printf("%d,%s,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
-		       p->pid, p->comm, p->vm_rss_kb, p->vm_swap_kb, p->vm_size_kb,
+		printf("%d,", p->pid);
+		putchar('"');
+		for (const char *c = p->comm; *c; c++) {
+			if (*c == '"') putchar('"');
+			putchar(*c);
+		}
+		printf("\",%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+		       p->vm_rss_kb, p->vm_swap_kb, p->vm_size_kb,
 		       p->rss_anon_kb, p->rss_file_kb, p->rss_shmem_kb,
 		       p->threads, p->uid);
 	}

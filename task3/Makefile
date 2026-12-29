@@ -15,9 +15,9 @@ PWD    := $(shell pwd)
 CC     ?= gcc
 CFLAGS ?= -O2 -Wall -Wextra
 
-USER_BINS := writer reader bench
+USER_BINS := writer reader bench kpipe_ext
 
-.PHONY: all user kmod test bench bench-run clean help check-kdir
+.PHONY: all user kmod test bench bench-run ext clean help check-kdir
 
 # -------------------------------------------------------------------
 # 重要: all 必须是本文件里第一个 target。
@@ -37,6 +37,12 @@ reader: reader.c kpipe.h
 	$(CC) $(CFLAGS) -o $@ $<
 
 bench: bench.c kpipe.h
+	$(CC) $(CFLAGS) -o $@ $<
+
+# ---- 扩展功能验证程序: 运行时扩容 + 唤醒水位线 (题目3 扩展) ----
+# 依赖 kpipe.h 里新增的 KPIPE_IOC_SET_SIZE / SET_WMARK / GET_WMARK,
+# 因此必须与本目录的 kpipe.h 一起编译。
+kpipe_ext: kpipe_ext.c kpipe.h
 	$(CC) $(CFLAGS) -o $@ $<
 
 kmod: check-kdir
@@ -68,6 +74,11 @@ test: all
 bench-run: all
 	bash run_test.sh
 
+# ---- 扩展功能验证: 运行时扩容 + 水位线 (需 root 与已加载的模块) ----
+# 独立目标, 不加入默认 all, 也不影响 test / bench-run 流程。
+ext: kpipe_ext
+	sudo ./kpipe_ext
+
 clean:
 	rm -f $(USER_BINS)
 	-$(MAKE) -C $(KDIR) M=$(PWD) clean
@@ -76,4 +87,5 @@ help:
 	@echo "make           编译全部"
 	@echo "make test      功能测试 + 阻塞 I/O 验证 (需 root)"
 	@echo "make bench-run RTT / 吞吐量基准测试 (需 root)"
+	@echo "make ext       扩容 + 水位线验证 (扩展, 需 root)"
 	@echo "make clean     清理"
