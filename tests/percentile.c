@@ -1,5 +1,5 @@
 #define main pfhist_cli
-#include "../task1/pfhist.c"
+#include "../labs/task1_memory/user/pfhist.c"
 #undef main
 #include <assert.h>
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 cd "$(dirname "$0")"
+labs=([2]=labs/task2_scheduler [4]=labs/task4_locks [6]=labs/task6_ramdisk)
 if (( EUID == 0 )); then echo '请用普通用户启动，脚本按需调用 sudo。'; exit 2; fi
 mode=${1:-menu}
 if [[ $mode == menu ]]; then
@@ -70,9 +71,9 @@ if [[ $mode == check ]]; then exit 0; fi
 stage=构建
 for n in $tasks; do
     if [[ $n == 2 ]]; then
-        make -C task2 clean && make -C task2 || fail '调度程序构建失败'
+        make -C "${labs[$n]}" clean && make -C "${labs[$n]}" || fail '调度程序构建失败'
     else
-        make -C "$kdir" M="$PWD/task$n" modules || fail "第 $n 题模块构建失败"
+        make -C "$kdir" M="$PWD/${labs[$n]}" modules || fail "第 $n 题模块构建失败"
     fi
 done >"$out/build.log" 2>&1
 sudo -v
@@ -83,16 +84,16 @@ for n in $tasks; do
     if [[ $n == 2 ]]; then
         rounds=5; seconds=10
         if [[ $mode == quick ]]; then rounds=1; seconds=2; fi
-        sudo python3 task2/run.py --rounds "$rounds" --seconds "$seconds" --out "$out/scheduler" | tee "$out/task2.log"
+        sudo python3 "${labs[$n]}/run.py" --rounds "$rounds" --seconds "$seconds" --out "$out/scheduler" | tee "$out/task2.log"
         sudo chown -R --no-dereference "$(id -u):$(id -g)" "$out/scheduler"
-        python3 task2/report.py "$out/scheduler"
+        python3 "${labs[$n]}/report.py" "$out/scheduler"
         cat "$out/scheduler/median.csv"
     else
-        sudo bash "task$n/test.sh" 2>&1 | tee "$out/task$n.log"
+        sudo bash "${labs[$n]}/test.sh" 2>&1 | tee "$out/task$n.log"
     fi
     verify "$n"
     echo "$stage 通过，已释放实验资源" | tee -a "$out/status.txt"
 done
 stage=生成汇总
-python3 overview.py "$out" "$mode"
+python3 tools/overview.py "$out" "$mode"
 echo "浏览器打开 $PWD/$out/index.html"

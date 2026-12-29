@@ -1,1 +1,0 @@
-obj-m := oslocks.o

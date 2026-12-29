@@ -6,9 +6,9 @@
 #include <unistd.h>
 #include <string.h>
 #include <sys/wait.h>
-#include "../task3/kpipe.h"
-#include "../pi/event.h"
-#include "../pi/watch.skel.h"
+#include "../labs/task3_pipe/include/kpipe.h"
+#include "../common/bpf/event.h"
+#include "../common/bpf/watch.skel.h"
 
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr,"failed: %s\n",#x); exit(1); } } while (0)
 static int wakes, runs;

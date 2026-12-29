@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 cd "$(dirname "$0")"
+labs=([1]=labs/task1_memory [2]=labs/task2_scheduler [3]=labs/task3_pipe
+      [4]=labs/task4_locks [5]=labs/task5_filesystem [6]=labs/task6_ramdisk)
 if (( EUID == 0 )); then echo '请用普通用户启动，脚本按需调用 sudo。'; exit 2; fi
 mode=${1:-menu}
 if [[ $mode == menu ]]; then
@@ -15,8 +17,8 @@ if [[ $mode == menu ]]; then
 fi
 case "$mode" in
     0) exit 0 ;;
-    p|pi) exec bash pi/demo.sh "${2:-quick}" ;;
-    d|chain) exec bash chain/demo.sh "${2:-quick}" ;;
+    p|pi) exec bash experiments/priority_inheritance/demo.sh "${2:-quick}" ;;
+    d|chain) exec bash experiments/lock_chain/demo.sh "${2:-quick}" ;;
     check|c) tasks="1 2 3 4 5 6"; mode=check ;;
     1|2|3|4|5|6) tasks=$mode ;;
     quick|7) tasks="1 2 3 4 5 6"; mode=quick ;;
@@ -79,11 +81,11 @@ if [[ $mode == check ]]; then exit 0; fi
 stage=构建
 for n in $tasks; do
     if [[ $n == 2 ]]; then
-        make -C task2 clean && make -C task2 || fail '调度程序构建失败'
+        make -C "${labs[$n]}" clean && make -C "${labs[$n]}" || fail '调度程序构建失败'
     elif [[ $n == 1 || $n == 3 || $n == 5 ]]; then
-        make -C "task$n" clean && make -C "task$n" || fail "第 $n 题构建失败"
+        make -C "${labs[$n]}" clean && make -C "${labs[$n]}" || fail "第 $n 题构建失败"
     else
-        make -C "$kdir" M="$PWD/task$n" modules || fail "第 $n 题模块构建失败"
+        make -C "$kdir" M="$PWD/${labs[$n]}" modules || fail "第 $n 题模块构建失败"
     fi
 done >"$out/build.log" 2>&1
 if [[ $tasks != 5 ]]; then sudo -v; fi
@@ -95,22 +97,22 @@ for n in $tasks; do
     if [[ $n == 1 ]]; then
         size=512; samples=10
         if [[ $mode == quick ]]; then size=64; samples=2; fi
-        sudo bash task1/run.sh "$size" "$samples" 2>&1 | tee "$out/task1.log"
+        sudo bash "${labs[$n]}/run.sh" "$size" "$samples" 2>&1 | tee "$out/task1.log"
         grep -E '^(tag,|[0-4]-|baseline,|series,)' "$out/task1.log" > "$out/memory.csv"
         [[ $(grep -c '^[0-4]-' "$out/memory.csv") -eq 5 ]]
     elif [[ $n == 3 ]]; then
-        sudo bash task3/run_test.sh "$mode" 2>&1 | tee "$out/task3.log"
+        sudo bash "${labs[$n]}/run_test.sh" "$mode" 2>&1 | tee "$out/task3.log"
     elif [[ $n == 5 ]]; then
-        (cd task5 && bash test.sh) 2>&1 | tee "$out/task5.log"
+        (cd "${labs[$n]}" && bash test.sh) 2>&1 | tee "$out/task5.log"
     elif [[ $n == 2 ]]; then
         rounds=5; seconds=10
         if [[ $mode == quick ]]; then rounds=1; seconds=2; fi
-        sudo python3 task2/run.py --rounds "$rounds" --seconds "$seconds" --out "$out/scheduler" | tee "$out/task2.log"
+        sudo python3 "${labs[$n]}/run.py" --rounds "$rounds" --seconds "$seconds" --out "$out/scheduler" | tee "$out/task2.log"
         sudo chown -R --no-dereference "$(id -u):$(id -g)" "$out/scheduler"
-        python3 task2/report.py "$out/scheduler"
+        python3 "${labs[$n]}/report.py" "$out/scheduler"
         cat "$out/scheduler/median.csv"
     else
-        sudo bash "task$n/test.sh" 2>&1 | tee "$out/task$n.log"
+        sudo bash "${labs[$n]}/test.sh" 2>&1 | tee "$out/task$n.log"
     fi
     verify "$n"
     echo "$stage 通过，已释放实验资源" | tee -a "$out/status.txt"
@@ -118,10 +120,10 @@ done
 if [[ $mode == quick || $mode == full || $mode == joint ]]; then
     stage=联合实验
     for n in $tasks; do verify "$n"; done
-    sudo python3 -Bu joint.py "$mode" 2>&1 | tee "$out/joint.log"
+    sudo python3 -Bu -m integration.joint "$mode" 2>&1 | tee "$out/joint.log"
     for n in $tasks; do verify "$n"; done
     echo "联合实验 1+6、5+6、3+4、2+3 通过" | tee -a "$out/status.txt"
 fi
 stage=生成汇总
-python3 overview.py "$out" "$mode"
+python3 tools/overview.py "$out" "$mode"
 echo "浏览器打开 $PWD/$out/index.html"

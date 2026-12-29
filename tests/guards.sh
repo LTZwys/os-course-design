@@ -18,13 +18,13 @@ reject() {
 }
 printf 'original' > "$work/image"
 ln -s "$work/image" "$work/link"
-reject task5/sfs format "$work/image"
-reject task5/sfs format "$work/link"
-reject task5/sfs ls "$work/image"
+reject labs/task5_filesystem/sfs format "$work/image"
+reject labs/task5_filesystem/sfs format "$work/link"
+reject labs/task5_filesystem/sfs ls "$work/image"
 [[ $(cat "$work/image") == original ]]
 echo "PASS existing image, symlink and invalid length rejected"
-reject task3/bench -t pipe -n 0
-reject task3/bench -t pipe -T 0
+reject labs/task3_pipe/bench -t pipe -n 0
+reject labs/task3_pipe/bench -t pipe -T 0
 echo "PASS invalid benchmarks rejected"
 mkdir -p results
 (
@@ -34,7 +34,7 @@ mkdir -p results
 ) 8>results/.lock
 echo "PASS parallel invocation rejected"
 [[ ! -e /sys/module/osram && ! -e /dev/osram0 ]]
-sudo insmod task6/osram.ko
+sudo insmod labs/task6_ramdisk/osram.ko
 owned=1
 sudo udevadm settle
 reject bash oslab.sh 6
