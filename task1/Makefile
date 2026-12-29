@@ -15,9 +15,9 @@ PWD    := $(shell pwd)
 CC     ?= gcc
 CFLAGS ?= -O2 -Wall -Wextra
 
-USER_BINS := memstat memtest
+USER_BINS := memstat memtest procstat
 
-.PHONY: all user kmod run clean help check-kdir
+.PHONY: all user kmod run clean help check-kdir bpf top
 
 # -------------------------------------------------------------------
 # 重要: all 必须是本文件里第一个 target。
@@ -35,6 +35,36 @@ memstat: memstat.c
 
 memtest: memtest.c
 	$(CC) $(CFLAGS) -o $@ $<
+
+# ---- 进程内存归因 Top-N (题目1 扩展, 纯用户态, 无额外依赖) ----
+procstat: procstat.c
+	$(CC) $(CFLAGS) -o $@ $<
+
+# ---- eBPF 缺页延迟直方图 (题目1 扩展, 可选; 需 clang/bpftool/libbpf) ----
+# 依赖链: vmlinux.h -> pfhist.bpf.o -> pfhist.bpf.skel.h -> pfhist
+# 这些是生成物, 不纳入版本控制 (见 .gitignore), 首次构建自动生成。
+CLANG   ?= clang
+BPFTOOL ?= bpftool
+BPF_CFLAGS := -g -O2 -target bpf -D__TARGET_ARCH_x86
+PFHIST_BINS := pfhist
+
+vmlinux.h:
+	@echo "  BTF     $@"
+	@$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > $@ 2>/dev/null || \
+		{ echo "[错误] 无法生成 vmlinux.h: 需要 root 且内核开启 CONFIG_DEBUG_INFO_BTF"; \
+		  echo "       试: sudo make bpf"; exit 1; }
+
+pfhist.bpf.o: pfhist.bpf.c vmlinux.h
+	@echo "  CLANG   $@"
+	@$(CLANG) $(BPF_CFLAGS) -c $< -o $@
+
+pfhist.bpf.skel.h: pfhist.bpf.o
+	@echo "  GEN     $@"
+	@$(BPFTOOL) gen skeleton $< > $@
+
+pfhist: pfhist.c pfhist.bpf.skel.h
+	@echo "  CC      $@"
+	@$(CC) $(CFLAGS) -o $@ pfhist.c -lbpf -lelf -lz
 
 kmod: check-kdir
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
@@ -64,8 +94,17 @@ check-kdir:
 run: user
 	bash run.sh
 
+# ---- 扩展功能入口 ----
+# 进程内存归因: 扫描 /proc/<pid>/status, 按 VmRSS 降序输出 Top-N
+top: procstat
+	./procstat -n 10
+
+# eBPF 缺页延迟直方图: 需 clang / bpftool / libbpf-dev, 部分步骤要 root
+bpf: $(PFHIST_BINS)
+
 clean:
-	rm -f $(USER_BINS)
+	rm -f $(USER_BINS) $(PFHIST_BINS)
+	rm -f pfhist.bpf.o pfhist.bpf.skel.h vmlinux.h
 	-$(MAKE) -C $(KDIR) M=$(PWD) clean
 
 help:
@@ -73,6 +112,8 @@ help:
 	@echo "make user   只编译用户态程序"
 	@echo "make kmod   只编译内核模块"
 	@echo "make run    运行分阶段内存实验"
+	@echo "make top    进程内存归因 Top 10 (扩展)"
+	@echo "make bpf    eBPF 缺页延迟直方图 (扩展, 需 clang/bpftool/libbpf)"
 	@echo "make clean  清理"
 	@echo ""
 	@echo "指定内核树: make kmod KDIR=/path/to/已prepare的内核树"
