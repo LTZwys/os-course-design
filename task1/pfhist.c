@@ -25,6 +25,8 @@
 #include <signal.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <time.h>
 #include <sys/resource.h>
 #include <bpf/bpf.h>
@@ -53,6 +55,7 @@ struct pf_stat {
 	u64 major_count;
 	u64 major_total_ns;
 	u64 error_count;
+	u64 retries;
 	u64 dropped;
 };
 
@@ -112,8 +115,10 @@ static int read_hist(int hist_fd, __u64 *out, int n)
 	for (i = 0; i < n; i++) {
 		__u32 key = (__u32)i;
 
-		if (bpf_map_lookup_elem(hist_fd, &key, percpu) != 0)
-			continue;
+		if (bpf_map_lookup_elem(hist_fd, &key, percpu) != 0) {
+			free(percpu);
+			return -1;
+		}
 		for (c = 0; c < ncpus; c++)
 			out[i] += percpu[c];
 	}
@@ -150,6 +155,7 @@ static int read_stat(int stat_fd, struct pf_stat *total)
 		total->major_count    += percpu[c].major_count;
 		total->major_total_ns += percpu[c].major_total_ns;
 		total->error_count    += percpu[c].error_count;
+		total->retries += percpu[c].retries;
 		total->dropped        += percpu[c].dropped;
 		if (percpu[c].max_ns > total->max_ns)
 			total->max_ns = percpu[c].max_ns;
@@ -159,30 +165,26 @@ static int read_stat(int stat_fd, struct pf_stat *total)
 	return 0;
 }
 
-/*
- * 从直方图计算百分位。
- *
- * 桶 i 代表 [2^i, 2^(i+1)) 纳秒, 所以返回的是桶上界 (偏保守)。
- * 只做整数运算, 避免浮点误差导致越界。
- */
-static __u64 percentile(const __u64 *h, int nbuckets, __u64 total, double p)
+/* Nearest rank, without rounding down small samples. */
+static int percentile(const __u64 *h, int n, __u64 total, unsigned p)
 {
-	__u64 target, acc = 0;
-	int i;
+	__u64 rank = total / 100 * p + (total % 100 * p + 99) / 100;
+	__u64 acc = 0;
 
-	if (!total)
-		return 0;
-
-	target = (__u64)(p * (double)total);
-	if (target == 0)
-		target = 1;
-
-	for (i = 0; i < nbuckets; i++) {
+	for (int i = 0; i < n; i++) {
 		acc += h[i];
-		if (acc >= target)
-			return (1ULL << i);	/* 桶上界 */
+		if (total && acc >= rank)
+			return i;
 	}
-	return (1ULL << nbuckets);
+	return -1;
+}
+
+static void interval(int i)
+{
+	if (i == 63)
+		printf("[%llu, 2^64) ns", 1ULL << 63);
+	else if (i >= 0)
+		printf("[%llu, %llu) ns", i ? 1ULL << i : 0, 1ULL << (i + 1));
 }
 
 /* 打印一个 ASCII 直方图 */
@@ -204,22 +206,19 @@ static void print_hist(const __u64 *h, int nbuckets, __u64 total, const char *ti
 	printf("  %-18s %10s %7s\n", "延迟区间", "次数", "占比");
 
 	for (i = 0; i < nbuckets; i++) {
-		__u64 lo, hi;
 		int bar;
 
 		if (!h[i])
 			continue;
 
-		lo = (i == 0) ? 0 : (1ULL << i);
-		hi = 1ULL << (i + 1);
 
 		/* 条形长度按最大值归一化到 40 列 */
 		bar = maxcnt ? (int)(h[i] * 40 / maxcnt) : 0;
 		if (bar == 0)
 			bar = 1;
 
-		printf("  [%8llu, %8llu) ns %10llu %6.2f%%  ",
-		       (unsigned long long)lo, (unsigned long long)hi,
+		interval(i);
+		printf(" %10llu %6.2f%%  ",
 		       (unsigned long long)h[i],
 		       100.0 * (double)h[i] / (double)total);
 
@@ -234,7 +233,6 @@ static void print_report(__u64 *hist, struct pf_stat *st, double elapsed,
 {
 	__u64 minor_hist[MAX_BUCKETS], major_hist[MAX_BUCKETS];
 	__u64 minor_total = 0, major_total = 0;
-	__u64 p50, p90, p99;
 	int i;
 
 	memcpy(minor_hist, hist + SET_MINOR * MAX_BUCKETS, sizeof(minor_hist));
@@ -247,15 +245,16 @@ static void print_report(__u64 *hist, struct pf_stat *st, double elapsed,
 
 	printf("\n==================== 缺页延迟直方图 [%s] ====================\n", tag);
 	printf("采样时长    : %.2f 秒\n", elapsed);
-	printf("缺页总数    : %llu 次 (%.0f 次/秒)\n",
+	printf("有效调用数    : %llu 次 (%.0f 次/秒)\n",
 	       (unsigned long long)st->count,
 	       elapsed > 0 ? (double)st->count / elapsed : 0.0);
-	printf("  主缺页    : %llu 次 (%.2f%%)  需要读磁盘/交换区, 代价高\n",
+	printf("  主缺页    : %llu 次 (%.2f%%)  设置 MAJOR 标志\n",
 	       (unsigned long long)st->major_count,
 	       st->count ? 100.0 * (double)st->major_count / (double)st->count : 0.0);
-	printf("  次缺页    : %llu 次 (%.2f%%)  页已在内存, 代价低\n",
+	printf("  次缺页    : %llu 次 (%.2f%%)  未设置 MAJOR 标志\n",
 	       (unsigned long long)(st->count - st->major_count),
 	       st->count ? 100.0 * (double)(st->count - st->major_count) / (double)st->count : 0.0);
+	printf("重试次数    : %llu\n", (unsigned long long)st->retries);
 	if (st->error_count)
 		printf("  处理失败  : %llu 次 (OOM/SIGBUS 等)\n",
 		       (unsigned long long)st->error_count);
@@ -273,7 +272,7 @@ static void print_report(__u64 *hist, struct pf_stat *st, double elapsed,
 	       (double)st->total_ns / (double)st->count / 1000.0);
 	printf("  最大      : %10.3f us\n", (double)st->max_ns / 1000.0);
 	if (st->major_count)
-		printf("  主缺页平均: %10.3f us  (读磁盘的代价)\n",
+		printf("  主缺页平均: %10.3f us  (标记为 MAJOR)\n",
 		       (double)st->major_total_ns / (double)st->major_count / 1000.0);
 	if (st->count > st->major_count)
 		printf("  次缺页平均: %10.3f us\n",
@@ -281,24 +280,19 @@ static void print_report(__u64 *hist, struct pf_stat *st, double elapsed,
 		       (double)(st->count - st->major_count) / 1000.0);
 
 	/* 百分位用次缺页的直方图算 (主缺页量通常极小, 混在一起会被淹没) */
-	p50 = percentile(minor_hist, MAX_BUCKETS, minor_total, 0.50);
-	p90 = percentile(minor_hist, MAX_BUCKETS, minor_total, 0.90);
-	p99 = percentile(minor_hist, MAX_BUCKETS, minor_total, 0.99);
 	if (minor_total) {
-		printf("\n次缺页百分位 (桶上界, 偏保守):\n");
-		printf("  P50       : %10.3f us\n", (double)p50 / 1000.0);
-		printf("  P90       : %10.3f us\n", (double)p90 / 1000.0);
-		printf("  P99       : %10.3f us\n", (double)p99 / 1000.0);
+		const unsigned ranks[] = {50, 90, 99};
+		for (int j = 0; j < 3; j++) {
+			printf("次缺页 P%u ", ranks[j]);
+			interval(percentile(minor_hist, MAX_BUCKETS, minor_total, ranks[j]));
+			putchar('\n');
+		}
 	}
 
 	print_hist(minor_hist, MAX_BUCKETS, minor_total, "次缺页延迟分布");
 	print_hist(major_hist, MAX_BUCKETS, major_total, "主缺页延迟分布");
 
-	printf("\n分析要点:\n");
-	printf("  1. 缺页次数相同, 耗时分布可能相差数个数量级 —— 次数不等于代价\n");
-	printf("  2. 主缺页(需读磁盘)通常在 100us~ms 级, 次缺页在 100ns~us 级\n");
-	printf("  3. 首次访问大块新内存时次缺页密集, 但若触发页缓存回收,\n");
-	printf("     主缺页会显著上升 —— 这是 MemFree 看不出来的\n");
+	printf("以上为 handle_mm_fault 单次调用耗时，重试和错误单列。\n");
 }
 
 int main(int argc, char **argv)
@@ -315,7 +309,13 @@ int main(int argc, char **argv)
 
 	while ((opt = getopt(argc, argv, "p:d:i:vh")) != -1) {
 		switch (opt) {
-		case 'p': target = (pid_t)atol(optarg); break;
+		case 'p': {
+			char *end;
+			long pid = strtol(optarg, &end, 10);
+			if (*end || pid <= 0 || pid > INT_MAX) return 2;
+			target = (pid_t)pid;
+			break;
+		}
 		case 'd': duration = atof(optarg); break;
 		case 'i': interval_ms = atol(optarg); break;
 		case 'v': verbose = 1; break;
@@ -324,7 +324,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (duration <= 0) {
+	if (!isfinite(duration) || duration <= 0 || interval_ms < 0) {
 		fprintf(stderr, "-d 必须大于 0\n");
 		return 1;
 	}
@@ -335,7 +335,7 @@ int main(int argc, char **argv)
 	sigaction(SIGTERM, &sa, NULL);
 
 	if (verbose)
-		libbpf_set_print(NULL);	/* 保留默认输出便于排错 */
+		fprintf(stderr, "libbpf diagnostics enabled\n");	/* 保留默认输出便于排错 */
 
 	skel = pfhist_bpf__open();
 	if (!skel) {
@@ -380,17 +380,19 @@ int main(int argc, char **argv)
 		printf("  PID   = %d\n", (int)target);
 	printf("采样时长: %.1f 秒\n", duration);
 	printf("按 Ctrl-C 可提前结束并输出当前统计\n");
-	fflush(stdout);
-
 	t0 = now_sec();
+	puts("PFHIST_READY");
+	fflush(stdout);
 
 	/* 周期性打印中间结果 */
 	if (interval_ms > 0) {
-		long slept = 0;
+		double remaining;
 
-		while (!stop && slept < (long)(duration * 1000)) {
-			usleep((useconds_t)(interval_ms * 1000));
-			slept += interval_ms;
+		while (!stop && (remaining = duration - (now_sec() - t0)) > 0) {
+			double wait = interval_ms / 1000.0;
+			if (wait > remaining) wait = remaining;
+			if (wait > 3600) wait = 3600;
+			usleep((useconds_t)(wait * 1e6));
 
 			if (read_stat(stat_fd, &st) == 0 && st.count) {
 				printf("  [%.1fs] 已捕获 %llu 次缺页, 平均 %.3f us\n",
@@ -405,6 +407,10 @@ int main(int argc, char **argv)
 			usleep(100000);	/* 100ms 轮询, 避免空转占满 CPU */
 	}
 
+	bpf_link__destroy(link_exit);
+	link_exit = NULL;
+	bpf_link__destroy(link_entry);
+	link_entry = NULL;
 	t1 = now_sec();
 
 	if (read_hist(hist_fd, hist, HIST_SETS * MAX_BUCKETS) != 0) {
@@ -418,6 +424,14 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
+	__u64 totals[2] = {};
+	for (int i = 0; i < HIST_SETS * MAX_BUCKETS; i++)
+		totals[i / MAX_BUCKETS] += hist[i];
+	if (totals[1] != st.major_count || totals[0] + totals[1] != st.count || st.dropped) {
+		fprintf(stderr, "incomplete histogram or dropped samples\n");
+		err = 1;
+	}
+	printf("PFHIST_COUNTS %llu %llu %llu %llu\n", totals[0], totals[1], st.count, st.dropped);
 	print_report(hist, &st, t1 - t0, stop ? "提前结束" : "采样完成");
 
 out:

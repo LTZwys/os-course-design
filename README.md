@@ -1,5 +1,7 @@
 # 操作系统课程设计 · 六题与多级锁依赖实验 v3.0.0
 
+第 1、3 题扩展可用 `bash tests/extensions.sh` 单独验证。见 [进程内存与缺页统计](task1/扩展功能说明.md) 和 [管道容量与唤醒水位](task3/扩展功能说明.md)。请在空闲实验虚拟机上运行。
+
 运行 `bash oslab.sh chain quick` 演示三把锁的五种模式，或用 `bash oslab.sh chain full` 完成 100 组测试。见 [多级锁依赖、闭环预检与 sched_ext 策略](chain/README.md)。实验独立启动，保留原六题和单锁对照入口。
 
 在新版本目录运行 `bash oslab.sh pi quick` 或 `bash oslab.sh pi full`。见 [锁竞争实验与追踪说明](pi/README.md)。此实验独立运行，不进入原六题的 quick / full，原调度算法未变。
