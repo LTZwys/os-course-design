@@ -34,3 +34,5 @@ results/
 /task1/vmlinux.h
 /task1/pfhist.bpf.o
 /task1/pfhist.bpf.skel.h
+# ---- 题目3 扩展 (运行时扩容 + 水位线) 的生成物 ----
+/task3/kpipe_ext

@@ -32,6 +32,25 @@
  *   nr_devs   设备个数, 默认 2
  *   debug     是否打印热路径调试日志 (1=是, 默认 0, 避免影响基准测试)
  *
+ * ================= 扩展功能 (题目3 增强) =================
+ *   1. 运行时扩容 (KPIPE_IOC_SET_SIZE)
+ *      不卸载模块就能调整缓冲区容量, 已有数据按原有顺序保留。
+ *      底层用 vmalloc 而不是 kmalloc —— 容量可能很大, kmalloc 要求物理连续
+ *      内存, 大块分配容易失败; vmalloc 只需虚拟连续。
+ *
+ *   2. 唤醒水位线 (KPIPE_IOC_SET_WMARK)
+ *      原始实现每次写入后都 wake_up 读者、每次读走后都 wake_up 写者。
+ *      批量传输时数据是"少量多次"到达的, 每次都唤醒会造成大量无效唤醒和
+ *      上下文切换。水位线让驱动攒够 low 字节才唤醒读者、腾出 high 字节才
+ *      唤醒写者, 用延迟换吞吐。
+ *
+ *      默认 low = high = 1, 即"有数据/有空间就唤醒", 与原始行为完全一致。
+ *
+ *      代价 (必须知道): 若写入量长期低于 low 且写者不再写入, 读者会一直
+ *      睡眠 (stall)。因此水位线只适合"持续高速传输"场景, 且必须配合
+ *      写者关闭时的强制唤醒 (见 kpipe_release) 与 ioctl 手动唤醒。
+ *      stats 里的 wakeups_skipped 可以量化被跳过的唤醒次数。
+ *
  * 编译: make
  * 加载: sudo insmod kpipe.ko
  * 卸载: sudo rmmod kpipe
@@ -46,6 +65,7 @@
 #include <linux/cdev.h>
 #include <linux/uaccess.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
 #include <linux/sched.h>
@@ -68,6 +88,21 @@ MODULE_PARM_DESC(nr_devs, "设备个数 (默认 2, 即 /dev/kpipe0 /dev/kpipe1)"
 static int debug;
 module_param(debug, int, 0644);
 MODULE_PARM_DESC(debug, "打印热路径调试日志 (0/1)");
+
+/*
+ * 水位线默认值: 1 表示"有数据/有空间就唤醒", 与未启用水位线时行为一致。
+ * 只作为 ioctl 未设置时的初值, 运行时可通过 KPIPE_IOC_SET_WMARK 修改。
+ */
+static unsigned int wmark_low = 1;
+module_param(wmark_low, uint, 0644);
+MODULE_PARM_DESC(wmark_low, "读唤醒水位线: count>=该值才唤醒读者 (默认 1)");
+
+static unsigned int wmark_high = 1;
+module_param(wmark_high, uint, 0644);
+MODULE_PARM_DESC(wmark_high, "写唤醒水位线: 空闲>=该值才唤醒写者 (默认 1)");
+
+/* 扩容上限: 防止误传巨大值耗尽内核内存 */
+#define KPIPE_MAX_BUF_SIZE (256u * 1024 * 1024)
 
 /* 热路径调试日志: 默认关闭, 避免刷爆 dmesg 和拖慢基准测试 */
 #define kpipe_dbg(fmt, ...) \
@@ -98,6 +133,16 @@ struct kpipe_dev {
 	u64 bytes_read;
 	u64 write_sleeps;
 	u64 read_sleeps;
+
+	/* 唤醒统计 (水位线扩展) */
+	u64 wakeups_reader;		/* 实际唤醒读者的次数 */
+	u64 wakeups_writer;		/* 实际唤醒写者的次数 */
+	u64 wakeups_skipped;		/* 因未达水位线而跳过的唤醒次数 */
+	u64 resizes;			/* 运行时扩容次数 */
+
+	/* 唤醒水位线: count>=wmark_low 才唤醒读者, 空闲>=wmark_high 才唤醒写者 */
+	size_t wmark_low;
+	size_t wmark_high;
 
 	int index;
 };
@@ -169,9 +214,19 @@ static int kpipe_release(struct inode *inode, struct file *filp)
 		dev->readers, dev->writers);
 	mutex_unlock(&dev->lock);
 
-	/* 最后一个写者关闭时唤醒读者, 让它们有机会读到 EOF 语义 */
-	if (last_writer)
+	/*
+	 * 最后一个写者关闭时**无条件**唤醒读者, 让它们有机会读到 EOF 语义。
+	 *
+	 * 这是水位线的 stall 保险: 若 wmark_low > 1 且写入量始终达不到它,
+	 * 读者会一直睡在 rq 上。写者关闭意味着"不会再有数据了",
+	 * 此时必须让读者醒来把缓冲区里剩下的数据读走, 否则数据永远取不到。
+	 */
+	if (last_writer) {
 		wake_up_interruptible(&dev->rq);
+		mutex_lock(&dev->lock);
+		dev->wakeups_reader++;
+		mutex_unlock(&dev->lock);
+	}
 
 	return 0;
 }
@@ -185,6 +240,7 @@ static ssize_t kpipe_read(struct file *filp, char __user *ubuf,
 	struct kpipe_dev *dev = filp->private_data;
 	size_t to_read, first, second, tail;
 	ssize_t copied = 0;
+	bool wake_writer = false;
 
 	if (!cnt)
 		return 0;
@@ -236,12 +292,22 @@ out_unlock:
 		dev->tail = (tail + (size_t)copied) % dev->size;
 		dev->count -= (size_t)copied;
 		dev->bytes_read += (u64)copied;
+
+		/*
+		 * 水位线判定: 腾出的空间达到 wmark_high 才唤醒写者。
+		 * wmark_high == 1 时等价于"有空间就唤醒" (原始行为)。
+		 */
+		if (dev->size - dev->count >= dev->wmark_high)
+			wake_writer = true;
+		else
+			dev->wakeups_skipped++;
 	}
 	mutex_unlock(&dev->lock);
 
-	if (copied > 0) {
+	if (wake_writer) {
 		/* 缓冲区腾出空间, 唤醒阻塞的写进程 */
 		wake_up_interruptible(&dev->wq);
+		dev->wakeups_writer++;
 
 		kpipe_dbg("kpipe%d: read pid=%d 读出 %zd 字节\n",
 			  dev->index, current->pid, copied);
@@ -267,6 +333,7 @@ static ssize_t kpipe_write(struct file *filp, const char __user *ubuf,
 	while (done < cnt) {
 		size_t space, to_write, first, second, head;
 		ssize_t copied = 0;
+		bool wake_reader = false;
 
 		if (mutex_lock_interruptible(&dev->lock))
 			return done ? (ssize_t)done : -ERESTARTSYS;
@@ -277,6 +344,17 @@ static ssize_t kpipe_write(struct file *filp, const char __user *ubuf,
 			if (filp->f_flags & O_NONBLOCK) {
 				mutex_unlock(&dev->lock);
 				return done ? (ssize_t)done : -EAGAIN;
+			}
+
+			/*
+			 * 缓冲区满, 本进程即将睡眠。
+			 * 此时**必须**无条件唤醒读者 —— 否则没有读者来取数据,
+			 * 本进程永远等不到空间, 与读者互相等待形成死锁。
+			 * 这是水位线不能省的例外。
+			 */
+			if (dev->count > 0) {
+				wake_up_interruptible(&dev->rq);
+				dev->wakeups_reader++;
 			}
 
 			dev->write_sleeps++;
@@ -315,6 +393,18 @@ out_unlock:
 			dev->count += (size_t)copied;
 			dev->bytes_written += (u64)copied;
 			done += (size_t)copied;
+
+			/*
+			 * 水位线判定: 攒够 wmark_low 字节才唤醒读者。
+			 * wmark_low == 1 时等价于"有数据就唤醒" (原始行为)。
+			 *
+			 * 例外: 缓冲区写满时必须唤醒 (见上方睡眠前逻辑),
+			 * 否则写者会与读者互相等待。
+			 */
+			if (dev->count >= dev->wmark_low || dev->count >= dev->size)
+				wake_reader = true;
+			else
+				dev->wakeups_skipped++;
 		}
 		mutex_unlock(&dev->lock);
 
@@ -322,7 +412,10 @@ out_unlock:
 			return done ? (ssize_t)done : -EFAULT;
 
 		/* 有新数据, 唤醒阻塞的读进程 */
-		wake_up_interruptible(&dev->rq);
+		if (wake_reader) {
+			wake_up_interruptible(&dev->rq);
+			dev->wakeups_reader++;
+		}
 
 		kpipe_dbg("kpipe%d: write pid=%d 写入 %zd 字节, 累计 %zu\n",
 			  dev->index, current->pid, copied, done);
@@ -350,12 +443,96 @@ static __poll_t kpipe_poll(struct file *filp, poll_table *wait)
 	return mask;
 }
 
+/* ================= 运行时扩容 / 水位线设置 (题目3 扩展) ================= */
+
+/*
+ * 运行时调整缓冲区容量, 已有数据按原有顺序保留。
+ *
+ * 必须在持有 dev->lock 的情况下调用 (调用方负责加锁), 因为要读写
+ * head/tail/count 并替换 dev->buf。
+ *
+ * 用 vmalloc 而不是 kmalloc:
+ *   kmalloc 要求物理连续内存, 容量上百 MB 时几乎必然失败;
+ *   vmalloc 只需虚拟地址连续, 大块分配可靠得多。
+ *   代价是 vmalloc 的内存无法直接 DMA, 且有页表开销 —— 对管道无所谓。
+ *
+ * 数据搬移: 环形缓冲区里 [tail, tail+count) 可能跨越数组末尾回绕,
+ * 扩容后按"从 0 开始线性排列"重新摆放, 这样新缓冲区的 tail = 0,
+ * 后续读写逻辑不用改。
+ *
+ * 返回 0 成功, 负 errno 失败 (失败时原缓冲区保持不变)。
+ */
+static int kpipe_do_resize(struct kpipe_dev *dev, size_t new_size)
+{
+	char *new_buf;
+	size_t n, first;
+
+	if (new_size < 16)
+		return -EINVAL;
+	if (new_size > KPIPE_MAX_BUF_SIZE)
+		return -EINVAL;
+	/* 不能缩到比已有数据还小, 否则装不下 */
+	if (new_size < dev->count)
+		return -EBUSY;
+
+	if (new_size == dev->size)
+		return 0;
+
+	new_buf = vmalloc(new_size);
+	if (!new_buf)
+		return -ENOMEM;
+
+	/* 按顺序把已有数据搬到新缓冲区开头 */
+	n = dev->count;
+	if (n) {
+		first = min(n, dev->size - dev->tail);	/* 环尾到数组末尾 */
+		memcpy(new_buf, dev->buf + dev->tail, first);
+		if (n > first)				/* 回绕部分 */
+			memcpy(new_buf + first, dev->buf, n - first);
+	}
+	/* 尾部清零, 避免把旧数据暴露给后续读取 (也便于调试时看到干净内存) */
+	if (new_size > n)
+		memset(new_buf + n, 0, new_size - n);
+
+	vfree(dev->buf);
+	dev->buf = new_buf;
+	dev->size = new_size;
+	dev->tail = 0;			/* 数据已线性化到开头 */
+	dev->head = n % new_size;	/* 接着往后写 */
+	dev->resizes++;
+
+	return 0;
+}
+
+/*
+ * 设置唤醒水位线。
+ *
+ * 取值约束:
+ *   low  >= 1 且 <= size   —— 超过容量永远达不到, 会导致读者永久 stall
+ *   high >= 1 且 <= size   —— 同理
+ * 超出范围直接拒绝, 而不是静默钳位: 让调用方明确知道设置无效。
+ */
+static int kpipe_set_wmark(struct kpipe_dev *dev,
+			   const struct kpipe_wmark *wm)
+{
+	if (wm->low < 1 || wm->high < 1)
+		return -EINVAL;
+	if (wm->low > dev->size || wm->high > dev->size)
+		return -EINVAL;
+
+	dev->wmark_low = wm->low;
+	dev->wmark_high = wm->high;
+	return 0;
+}
+
 /* ================= ioctl ================= */
 static long kpipe_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct kpipe_dev *dev = filp->private_data;
 	struct kpipe_stats st;
+	struct kpipe_wmark wm;
 	u32 val;
+	int ret;
 
 	switch (cmd) {
 	case KPIPE_IOC_GET_SIZE:
@@ -398,8 +575,65 @@ static long kpipe_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		st.open_readers = dev->readers;
 		st.open_writers = dev->writers;
 		st.buf_size = (u32)dev->size;
+		st.wakeups_reader = dev->wakeups_reader;
+		st.wakeups_writer = dev->wakeups_writer;
+		st.wakeups_skipped = dev->wakeups_skipped;
+		st.resizes = dev->resizes;
+		st.wmark_low = (u32)dev->wmark_low;
+		st.wmark_high = (u32)dev->wmark_high;
 		mutex_unlock(&dev->lock);
 		if (copy_to_user((void __user *)arg, &st, sizeof(st)))
+			return -EFAULT;
+		return 0;
+
+	case KPIPE_IOC_SET_SIZE:
+		if (copy_from_user(&val, (void __user *)arg, sizeof(val)))
+			return -EFAULT;
+
+		mutex_lock(&dev->lock);
+		ret = kpipe_do_resize(dev, (size_t)val);
+		if (ret == 0) {
+			/*
+			 * 扩容后空间变大, 原来因缓冲区满而睡的写者现在能写了;
+			 * 缩容不可能发生 (kpipe_do_resize 拒绝缩到比 count 小),
+			 * 所以只需唤醒写者。
+			 */
+			wake_up_interruptible(&dev->wq);
+			dev->wakeups_writer++;
+			pr_info("kpipe%d: 容量调整为 %u 字节 (保留 %zu 字节数据)\n",
+				dev->index, val, dev->count);
+		}
+		mutex_unlock(&dev->lock);
+		return ret;
+
+	case KPIPE_IOC_SET_WMARK:
+		if (copy_from_user(&wm, (void __user *)arg, sizeof(wm)))
+			return -EFAULT;
+
+		mutex_lock(&dev->lock);
+		ret = kpipe_set_wmark(dev, &wm);
+		if (ret == 0) {
+			/*
+			 * 水位线调低后, 原来被跳过的唤醒可能现在该补上:
+			 * 无条件唤醒一次, 让等待者重新复查条件。
+			 */
+			wake_up_interruptible(&dev->rq);
+			wake_up_interruptible(&dev->wq);
+			dev->wakeups_reader++;
+			dev->wakeups_writer++;
+			pr_info("kpipe%d: 水位线 low=%u high=%u\n",
+				dev->index, wm.low, wm.high);
+		}
+		mutex_unlock(&dev->lock);
+		return ret;
+
+	case KPIPE_IOC_GET_WMARK:
+		memset(&wm, 0, sizeof(wm));
+		mutex_lock(&dev->lock);
+		wm.low = (u32)dev->wmark_low;
+		wm.high = (u32)dev->wmark_high;
+		mutex_unlock(&dev->lock);
+		if (copy_to_user((void __user *)arg, &wm, sizeof(wm)))
 			return -EFAULT;
 		return 0;
 
@@ -470,7 +704,12 @@ static int __init kpipe_init(void)
 
 		dev->index = i;
 		dev->size = buf_size;
-		dev->buf = kzalloc(dev->size, GFP_KERNEL);
+		/*
+		 * 用 vzalloc 而不是 kzalloc: 扩容后容量可能很大,
+		 * kmalloc 要求物理连续内存, 大块必然失败。
+		 * vzalloc = vmalloc + 清零, 与 kpipe_do_resize 的 vfree 配对。
+		 */
+		dev->buf = vzalloc(dev->size);
 		if (!dev->buf) {
 			ret = -ENOMEM;
 			pr_err("kpipe%d: 缓冲区分配失败\n", i);
@@ -483,12 +722,22 @@ static int __init kpipe_init(void)
 		dev->head = dev->tail = dev->count = 0;
 		dev->readers = dev->writers = 0;
 
+		/*
+		 * 水位线初值: 模块参数默认 1, 但要钳位到容量以内 ——
+		 * 若 buf_size 被设得比 wmark 还小, 水位线永远达不到,
+		 * 读者会永久 stall。
+		 */
+		dev->wmark_low = wmark_low ? min_t(size_t, wmark_low, dev->size) : 1;
+		dev->wmark_high = wmark_high ? min_t(size_t, wmark_high, dev->size) : 1;
+		dev->wakeups_reader = dev->wakeups_writer = 0;
+		dev->wakeups_skipped = dev->resizes = 0;
+
 		cdev_init(&dev->cdev, &kpipe_fops);
 		dev->cdev.owner = THIS_MODULE;
 		ret = cdev_add(&dev->cdev, MKDEV(MAJOR(kpipe_devt), i), 1);
 		if (ret) {
 			pr_err("kpipe%d: cdev_add 失败: %d\n", i, ret);
-			kfree(dev->buf);
+			vfree(dev->buf);
 			dev->buf = NULL;
 			goto err_devs;
 		}
@@ -499,7 +748,7 @@ static int __init kpipe_init(void)
 			ret = -ENODEV;
 			pr_err("kpipe%d: device_create 失败\n", i);
 			cdev_del(&dev->cdev);
-			kfree(dev->buf);
+			vfree(dev->buf);
 			dev->buf = NULL;
 			goto err_devs;
 		}
@@ -516,7 +765,7 @@ err_devs:
 	while (--i >= 0) {
 		device_destroy(kpipe_class, MKDEV(MAJOR(kpipe_devt), i));
 		cdev_del(&kpipe_devs[i].cdev);
-		kfree(kpipe_devs[i].buf);
+		vfree(kpipe_devs[i].buf);
 	}
 	kfree(kpipe_devs);
 	kpipe_devs = NULL;
@@ -539,7 +788,7 @@ static void __exit kpipe_exit(void)
 			kpipe_devs[i].read_sleeps, kpipe_devs[i].write_sleeps);
 		device_destroy(kpipe_class, MKDEV(MAJOR(kpipe_devt), i));
 		cdev_del(&kpipe_devs[i].cdev);
-		kfree(kpipe_devs[i].buf);
+		vfree(kpipe_devs[i].buf);
 	}
 
 	kfree(kpipe_devs);
