@@ -65,8 +65,9 @@ static void sample(const char *tag)
 	}
 }
 
-/* 本进程状态: RSS / 缺页次数 */
+/* 本进程状态: 虚拟地址空间、常驻内存和缺页次数 */
 struct proc_stat {
+	long size_kb;
 	long rss_kb;
 	long minflt;
 	long majflt;
@@ -78,21 +79,29 @@ static void read_proc_stat(struct proc_stat *s)
 	char line[256];
 	struct rusage ru;
 
-	s->rss_kb = 0;
+	s->size_kb = s->rss_kb = -1;
 	s->minflt = s->majflt = 0;
 
 	fp = fopen("/proc/self/status", "r");
 	if (fp) {
 		while (fgets(line, sizeof(line), fp)) {
-			if (strncmp(line, "VmRSS:", 6) == 0)
+			if (strncmp(line, "VmSize:", 7) == 0)
+				s->size_kb = atol(line + 7);
+			else if (strncmp(line, "VmRSS:", 6) == 0)
 				s->rss_kb = atol(line + 6);
 		}
 		fclose(fp);
 	}
-	if (getrusage(RUSAGE_SELF, &ru) == 0) {
-		s->minflt = ru.ru_minflt;
-		s->majflt = ru.ru_majflt;
+	if (s->size_kb < 0 || s->rss_kb < 0) {
+		fprintf(stderr, "无法读取 /proc/self/status 中的 VmSize 或 VmRSS\n");
+		exit(EXIT_FAILURE);
 	}
+	if (getrusage(RUSAGE_SELF, &ru) != 0) {
+		perror("getrusage");
+		exit(EXIT_FAILURE);
+	}
+	s->minflt = ru.ru_minflt;
+	s->majflt = ru.ru_majflt;
 }
 
 static void report(const char *tag, struct proc_stat *base)
@@ -101,9 +110,9 @@ static void report(const char *tag, struct proc_stat *base)
 	double t = now_sec();
 
 	read_proc_stat(&cur);
-	printf(">>> [%s] t=%.2fs  VmRSS=%ld kB (%+ld kB)  "
+	printf(">>> [%s] t=%.2fs  VmSize=%ld kB  VmRSS=%ld kB (%+ld kB)  "
 	       "本进程 minflt=%ld (+%ld) majflt=%ld (+%ld)\n",
-	       tag, t, cur.rss_kb, cur.rss_kb - base->rss_kb,
+	       tag, t, cur.size_kb, cur.rss_kb, cur.rss_kb - base->rss_kb,
 	       cur.minflt, cur.minflt - base->minflt,
 	       cur.majflt, cur.majflt - base->majflt);
 	sample(tag);

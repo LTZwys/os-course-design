@@ -4,7 +4,14 @@ cd "$(dirname "$0")"
 labs=([1]=labs/task1_memory [2]=labs/task2_scheduler [3]=labs/task3_pipe
       [4]=labs/task4_locks [5]=labs/task5_filesystem [6]=labs/task6_ramdisk)
 if (( EUID == 0 )); then echo '请用普通用户启动，脚本按需调用 sudo。'; exit 2; fi
-mode=${1:-menu}
+mode=${1:-tui}
+if [[ -z ${OSLAB_TUI:-} && $mode =~ ^[1-8]$ && -t 0 && -t 1 ]]; then
+    exec python3 tools/tui.py --task "$mode"
+fi
+if [[ $mode == tui ]]; then
+    shift || true
+    exec python3 tools/tui.py "$@"
+fi
 if [[ $mode == menu ]]; then
     printf '%s\n' 'OS 课程设计  /  六题整合版' \
       '1  内存统计    2  调度对照    3  阻塞管道' \
@@ -49,9 +56,9 @@ finish() {
     if (( rc )); then
         echo "失败或中断：$stage（退出码 $rc），请检查对应日志和资源状态。" | tee -a "$out/status.txt"
     else
-        echo '已完成' | tee -a "$out/status.txt"
+        echo '已完成' >> "$out/status.txt"
     fi
-    echo "结果目录：$PWD/$out"
+    if [[ -n ${OSLAB_TUI:-} ]]; then printf 'OSLAB_RUN=%s\n' "$PWD/$out"; fi
     exit "$rc"
 }
 trap finish EXIT
@@ -96,20 +103,20 @@ for n in $tasks; do
     verify "$n"
     if [[ $n == 1 ]]; then
         size=512; samples=10
-        if [[ $mode == quick ]]; then size=64; samples=2; fi
+        if [[ $mode == quick || ${OSLAB_TUI:-} == quick ]]; then size=64; samples=2; fi
         sudo bash "${labs[$n]}/run.sh" "$size" "$samples" 2>&1 | tee "$out/task1.log"
         grep -E '^(tag,|[0-4]-|baseline,|series,)' "$out/task1.log" > "$out/memory.csv"
         [[ $(grep -c '^[0-4]-' "$out/memory.csv") -eq 5 ]]
     elif [[ $n == 3 ]]; then
-        sudo bash "${labs[$n]}/run_test.sh" "$mode" 2>&1 | tee "$out/task3.log"
+        sudo bash "${labs[$n]}/run_test.sh" "${OSLAB_TUI:-$mode}" 2>&1 | tee "$out/task3.log"
     elif [[ $n == 5 ]]; then
         (cd "${labs[$n]}" && bash test.sh) 2>&1 | tee "$out/task5.log"
     elif [[ $n == 2 ]]; then
         rounds=5; seconds=10
-        if [[ $mode == quick ]]; then rounds=1; seconds=2; fi
+        if [[ $mode == quick || ${OSLAB_TUI:-} == quick ]]; then rounds=1; seconds=2; fi
         sudo python3 "${labs[$n]}/run.py" --rounds "$rounds" --seconds "$seconds" --out "$out/scheduler" | tee "$out/task2.log"
         sudo chown -R --no-dereference "$(id -u):$(id -g)" "$out/scheduler"
-        python3 "${labs[$n]}/report.py" "$out/scheduler"
+        if [[ -z ${OSLAB_TUI:-} ]]; then python3 "${labs[$n]}/report.py" "$out/scheduler"; fi
         cat "$out/scheduler/median.csv"
     else
         sudo bash "${labs[$n]}/test.sh" 2>&1 | tee "$out/task$n.log"
@@ -120,10 +127,10 @@ done
 if [[ $mode == quick || $mode == full || $mode == joint ]]; then
     stage=联合实验
     for n in $tasks; do verify "$n"; done
-    sudo python3 -Bu -m integration.joint "$mode" 2>&1 | tee "$out/joint.log"
+    sudo python3 -Bu -m integration.joint "${OSLAB_TUI:-$mode}" 2>&1 | tee "$out/joint.log"
     for n in $tasks; do verify "$n"; done
     echo "联合实验 1+6、5+6、3+4、2+3 通过" | tee -a "$out/status.txt"
 fi
+if [[ -n ${OSLAB_TUI:-} ]]; then exit 0; fi
 stage=生成汇总
 python3 tools/overview.py "$out" "$mode"
-echo "浏览器打开 $PWD/$out/index.html"

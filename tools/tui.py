@@ -1,0 +1,608 @@
+"""One experiment per terminal screen. Parse only the selected run's evidence."""
+import argparse
+import csv
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import select
+from contextlib import contextmanager
+import unicodedata
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+# key, title, shared run, evidence path
+VIEWS = {
+    '1': ('内存使用信息统计', '1', 'task1.log'),
+    '2': ('进程调度', '2', 'scheduler/median.csv'),
+    '3': ('管道通信', '3', 'task3.log'),
+    '4': ('临界区管理', '4', 'task4.log'),
+    '5': ('简易文件系统', '5', 'task5.log'),
+    '6': ('新增Linux驱动程序', '6', 'task6.log'),
+    'f': ('次缺页处理耗时分布', 'extensions', 'extensions.log'),
+    'w': ('管道通知阈值对读进程唤醒次数的影响', 'extensions', 'extensions.log'),
+    '7': ('优先级反转与优先级继承', 'pi', 'summary.csv'),
+    '8': ('多级锁依赖感知调度', 'chain', 'samples.csv'),
+}
+TASKS = '12345678'
+POLICY = {'default': '默认', 'fixed': '固定', 'adaptive': '自适应'}
+
+
+def width(s):
+    return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in s)
+
+
+def table(rows):
+    cols = [max(width(str(v)) for v in col) for col in zip(*rows)]
+    lines = []
+    for row in rows:
+        cells = []
+        for i, (n, val) in enumerate(zip(cols, row)):
+            val = str(val)
+            pad = ' ' * (n - width(val))
+            cells.append(val + pad if not i or rows[0][i] == '说明' else pad + val)
+        lines.append('    '.join(cells))
+    return '\n'.join(lines)
+
+
+def memory_rows(text):
+    rows = [('项目', '读数', '说明')]
+    for name, unit, note in [
+        ('MemTotal', 'kB', '物理内存总量'),
+        ('MemFree', 'kB', '完全空闲的内存'),
+        ('MemAvailable', 'kB', '可用内存(内核估算)'),
+        ('pgfault', '次', '缺页异常总次数(次缺页+主缺页)'),
+    ]:
+        sample = re.search(rf'^\s*{name}:?\s+(\d+)(?:\s|$)', text, re.M)
+        if not sample:
+            raise ValueError(f'缺少记录 {name}')
+        rows.append((name, f'{sample[1]} {unit}', note))
+    return rows
+
+
+def pages(key, path):
+    text = path.read_text(encoding='utf8')
+    def find(pattern, n=None):
+        matches = re.findall(pattern, text, re.M)
+        if not matches or (n is not None and len(matches) != n):
+            raise ValueError('缺少记录或条数异常')
+        return matches
+
+    def one(pattern):
+        return find(pattern, 1)[0]
+
+    def require(token):
+        if token not in text:
+            raise ValueError('缺少记录 ' + token)
+
+    def data():
+        return list(csv.DictReader(text.splitlines()))
+
+    if key == '1':
+        baseline = re.search(r'内存统计 \[baseline\](.*?)(?=内存统计 \[|\Z)', text, re.S)
+        if not baseline:
+            raise ValueError('缺少内存基线记录')
+        yield '系统内存与缺页统计 · 实验前', memory_rows(baseline[1])
+        size, page_bytes = one(r'memtest 启动: 申请 (\d+) MB .*页大小 (\d+) B')
+        header = one(r'^tag,timestamp,.*$')
+        system = list(csv.DictReader([header, *find(r'^[0-4]-[^,\n]+,.*$',5)]))
+        points = find(r'^>>> \[([0-4]-[^\]]+)\] (.*)$',5)
+        rows = [('阶段','MemFree','MemAvailable','VmSize','VmRSS','新增次缺页')]
+        names = ('申请前','申请未访问','逐页写入后','逐页读取后','释放后')
+        prev = None
+        for i, ((tag, line), rec) in enumerate(zip(points,system)):
+            if rec['tag'] != tag or not tag.startswith(f'{i}-'):
+                raise ValueError('系统与进程的采样阶段不匹配')
+            fields = dict(re.findall(r'(VmSize|VmRSS|minflt)=(\d+)',line))
+            faults = int(fields['minflt'])
+            if prev is not None and faults < prev:
+                raise ValueError('进程累计次缺页计数回退')
+            vm = f"{int(fields['VmSize'])/1024:.2f}" if 'VmSize' in fields else '—'
+            rows.append((names[i], f"{int(rec['MemFree_kB'])/1024:.2f}",
+                         f"{int(rec['MemAvailable_kB'])/1024:.2f}",vm,
+                         f"{int(fields['VmRSS'])/1024:.2f}",'—' if prev is None else faults-prev))
+            prev = faults
+        yield f'申请 {size} MiB    页大小 {int(page_bytes)/1024:g} KiB    内存单位 MiB', rows
+    elif key == '2':
+        records = data()
+        for scene, title, cols, fields in [
+            ('cpu', '8 个计算进程 / 2 vCPU', ('完成 (s)', '切换次数'), ('wall_s', 'switches')),
+            ('mixed', '6 计算 + 2 周期 / 2 vCPU', ('P95 (ms)', '错过周期 %'), ('p95_ms', 'missed_pct')),
+        ]:
+            rows = [('策略', *cols)]
+            for mode, name in POLICY.items():
+                record, = [r for r in records if r['scene'] == scene and r['mode'] == mode]
+                rows.append((name, *(record[f] for f in fields)))
+            yield title, rows
+        log = path.parent/'mixed-1-adaptive.log'
+        if log.exists():
+            counts = re.findall(r'(\d+ms)=(\d+)',log.read_text())
+            yield '混合负载  ·  自适应第 1 轮', [('时间片','入队次数'), *counts]
+    elif key == '3':
+        readers = find(r'^(reader|writer) blocked (\S+) (.+)$', 2)
+        sizes = find(r'PASS \w+ first, wraparound (\d+) bytes', 2)
+        yield f'缓冲区 64 KiB  ·  每组比对 {sizes[0]} B', [
+            ('先启动', '状态', '等待位置'), *readers]
+        rows = [('通道', 'RTT (μs)', '吞吐 (MiB/s)')]
+        for kind in ('pipe', 'kpipe'):
+            iters, delay = one(fr'type=rtt transport={kind} iters=(\d+).*rtt_us=([\d.]+)')
+            size, rate = one(fr'type=throughput transport={kind} .*bytes=(\d+).*mbps=([\d.]+)')
+            rows.append((kind, delay, rate))
+        yield f'1 B 往返 × {iters}  ·  批量 {int(size)//1048576} MiB', rows
+    elif key == '4':
+        rows = [('模式', '预期', '实测', '丢失更新')]
+        for i, mode in enumerate(('无锁', '自旋锁')):
+            actual, target = one(fr'mode={i} final=(\d+) expected=(\d+)')
+            rows.append((mode, target, actual, int(target)-int(actual)))
+        yield '4 线程 × 200000 次递增', rows
+        chunks = text.split('mode=0 final=')
+        snaps = [dict(re.findall(r'oslocks (\d+) done snapshot=(\d+)',x))
+                 for x in (chunks[0],chunks[1].split('mode=1 final=')[0])]
+        yield '线程结束时的共享计数', [('线程','无锁','自旋锁')] + [
+            (i,snaps[0][str(i)],snaps[1][str(i)]) for i in range(4)]
+        starts = find(r'\[\s*([\d.]+)\] oslocks (\d+) 已获取锁', 4)
+        stops = find(r'\[\s*([\d.]+)\] oslocks (\d+) 即将释放锁 count=(\d+)', 4)
+        base = float(starts[0][0])
+        rows = [('线程', '获取 (s)', '释放前 (s)', '计数')]
+        for (start, tid), (end, owner, count) in zip(starts, stops):
+            if tid != owner:
+                raise ValueError('锁事件不配对')
+            rows.append((tid, f'{float(start)-base:.6f}', f'{float(end)-base:.6f}', count))
+        yield '互斥锁  ·  持锁睡眠 1 s  ·  相对时间', rows
+        yield '持锁期间  ·  首次线程采样', [('线程', '状态', '等待位置'), *workers(text)]
+        events = find(r'\[\s*([\d.]+)\] oslocks (\d+) (尝试获取锁|已获取锁|即将释放锁)',12)
+        yield 'dmesg  ·  互斥锁', [('时间 (s)','线程','事件'), *events]
+    elif key == '5':
+        passed, failed = one(r'测试汇总: 通过 (\d+) 项, 失败 (\d+) 项')
+        before, after = one(r'删除后空闲块数增加 \((\d+) -> (\d+)\)')
+        results = [('操作', '输出')]
+        for token, name in [('读取内容正确','创建 / 读取'), ('追加写入正确','追加'), ('覆盖写入正确','覆盖'), ('2MB 文件内容一致','2 MiB 文件比对')]:
+            require('[通过] '+token)
+            results.append((name, '一致'))
+        yield f'SFS 镜像  ·  通过 {passed}  失败 {failed}', results
+        yield '空间回收  ·  空闲块', [('删除前', '删除后', '回收'), (before, after, int(after)-int(before))]
+    elif key == '6':
+        values = find(r'^VmallocUsed:\s+(\d+)',4)
+        yield '/dev/osram0  ·  320 MiB', [('阶段','VmallocUsed (MiB)')] + [
+            (name,f'{int(v)/1024:.2f}') for name,v in zip(('装入前','装入后','读写后','卸载后'),values)]
+        a, b = one(r'^source ([0-9a-f]{64})$'), one(r'^device ([0-9a-f]{64})$')
+        require('PASS 256 MiB, last sector, EOF')
+        yield '/dev/osram0  ·  写入并读回 256 MiB', [
+            ('检查', '输出'), ('SHA-256', '一致' if a == b else '不一致'),
+            ('末扇区', '可读写'), ('容量边界', 'EOF')]
+    elif key == 'f':
+        if 'PASS extensions' not in text:
+            require('PASS gated memtest')
+        calls = one(r'有效调用数\s*:\s*(\d+)')
+        yield f'缺页处理  ·  有效调用 {calls} 次', [('次缺页','耗时区间')] + find(r'次缺页 (P\d+) (.+)',3)
+    elif key == 'w':
+        require('PASS extensions')
+        yield '512 次写入 × 64 B', [('通知阈值 (B)','驱动通知次数','读进程唤醒次数','读进程调入次数')] + find(
+            r'low=(\d+) calls=(\d+) reader_wakeups=(\d+) reader_switch_ins=(\d+)',2)
+    elif key == '7':
+        rows = [('中优先级线程干扰时长 (ms)','普通互斥锁','优先级继承锁')]
+        for rec in data():
+            rows.append((rec['load_ms'], *(f"{float(rec[k+'_median_ms']):.3f}" for k in ('plain','pi'))))
+        yield '高优先级线程等待锁的时间中位数 (ms)', rows
+    elif key == '8':
+        records = data()
+        cycles = [r for r in records if r['mode']=='cycle']
+        if not cycles:
+            raise ValueError('缺少闭环记录')
+        for modes, names in [(('fifo','aware'),('FIFO','依赖感知')), (('plain','pi'),('普通互斥锁','优先级继承锁'))]:
+            rows = [('依赖深度', *names)]
+            for depth in sorted({r['depth'] for r in records if r['mode'] in modes},key=int):
+                values = [statistics.median(float(r['wait_ms']) for r in records
+                                            if r['depth']==depth and r['mode']==m) for m in modes]
+                rows.append((depth, *(f'{v:.3f}' for v in values)))
+            title = '调度策略对比' if modes[0]=='fifo' else '互斥锁对比'
+            yield title+' · 等待时间中位数 (ms)', rows
+        yield '循环等待检测', [('闭环请求次数','拒绝次数'), (len(cycles),sum(int(r['rejected']) for r in cycles))]
+
+
+def workers(text):
+    items = re.findall(r'^\s*\d+\s+(\S+)\s+(\S+)\s+(oslock\d+)', text, re.M)
+    if len(items) < 4:
+        raise ValueError('缺少线程快照')
+    return [(name,state,where) for state,where,name in items[:4]]
+
+
+def evidence(folder, key):
+    _, group, name = VIEWS[key]
+    if not (folder / name).exists():
+        prefix = {'extensions': 'extensions-', 'pi': 'pi-', 'chain': 'chain-'}.get(group, '*-full-')
+        matches = list(folder.glob(prefix + '*/' + name))
+        if len(matches) != 1:
+            raise ValueError('没有唯一记录，请指定单次实验目录')
+        folder = matches[0].parents[len(Path(name).parts)-1]
+    if group not in ('pi','chain','extensions'):
+        if '已完成' not in (folder/'status.txt').read_text(encoding='utf8').splitlines():
+            raise ValueError('本轮未完成')
+    return folder / name
+
+
+def run(group, mode):
+    results = ROOT/'results'
+    results.mkdir(exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix='tui-', dir=results))
+    log = folder/('extensions.log' if group == 'extensions' else 'run.log')
+    cmd = ['bash','oslab.sh',group,mode]
+    if group == 'extensions':
+        cmd = ['bash','tests/extensions.sh']
+    with log.open('wb') as output:
+        proc = subprocess.run(cmd, cwd=ROOT, env=dict(os.environ, OSLAB_TUI=mode),
+                              stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
+    text = log.read_text(encoding='utf8',errors='replace')
+    if proc.returncode:
+        raise ValueError('\n'.join(text.splitlines()[-3:]) or f'实验失败 {log}')
+    if group == 'extensions':
+        return folder
+    match = re.search(r'^(?:OSLAB_RUN=|本轮目录 )(.+)$', text, re.M)
+    if not match:
+        raise ValueError(f'无法定位结果  {log}')
+    return Path(match[1])
+
+
+def clear():
+    if sys.stdout.isatty() and os.environ.get('TERM') != 'dumb':
+        print('\033[2J\033[H', end='')
+
+
+def menu():
+    clear()
+    for key in TASKS:
+        if key == '7':
+            print()
+        print(f'  {key}  {VIEWS[key][0]}')
+
+
+# A menu is useful only when the actions differ.
+MODULES = {
+    '3': [('终端收发','text'),('空缓冲区读阻塞','empty'),('满缓冲区写阻塞','full'),
+          ('读写校验与管道性能对比','3'),('通知阈值与读进程唤醒次数','w')],
+    '4': [('自旋锁与无锁计数对比','short'),('互斥锁的睡眠与唤醒','long'),
+          ('观察线程状态（第二终端）','watch'),('两种锁的适用场景','tradeoff'),
+          ('自定义线程数与递增次数','locks')],
+    '5': [('文件命令交互','sfs'),('文件读写与空间回收测试','5')],
+}
+
+
+def interactive(action):
+    import fcntl
+    if action == 'tradeoff':
+        print('  临界区              锁的代价\n')
+        print('  长操作 + spinlock   竞争者忙等，占用 CPU，持锁时禁止睡眠')
+        print('  短操作 + mutex      无竞争有快速路径，竞争时可能睡眠、唤醒和切换')
+        print('  本实验              count++ 用 spinlock，msleep(1000) 用 mutex')
+        input('\n  回车返回 ')
+        return
+    if action == 'watch':
+        # The observer must not contend for the experiment lock.
+        subprocess.run(['sudo','python3','-I',str(ROOT/'tools/lock_demo.py'),'watch'])
+        input('  回车返回 ')
+        return
+    pipe = action != 'sfs'
+    lab = ROOT/('labs/task3_pipe' if pipe else 'labs/task5_filesystem')
+    if not lab.is_dir():
+        lab = ROOT/('task3' if pipe else 'task5')
+    (ROOT/'results').mkdir(exist_ok=True)
+    with (ROOT/'results/.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action in ('locks','short','long'):
+            lab = ROOT/'labs/task4_locks'
+            if not lab.is_dir():
+                lab = ROOT/'task4'
+            build = subprocess.run(['make','-s','-C',f'/lib/modules/{os.uname().release}/build',
+                                    f'M={lab}','modules'],capture_output=True,text=True)
+            if build.returncode:
+                raise ValueError('\n'.join((build.stdout+build.stderr).splitlines()[-4:]))
+            subprocess.run(['sudo','python3','-I',str(ROOT/'tools/lock_demo.py'),action],cwd=lab)
+            if action != 'locks':
+                input('  回车返回 ')
+            return
+        if pipe:
+            subprocess.run(['sudo','-v'],check=True)
+        make = subprocess.run(['make','-s'],cwd=lab,capture_output=True,text=True)
+        if make.returncode:
+            raise ValueError('\n'.join((make.stdout+make.stderr).splitlines()[-4:]))
+        if pipe:
+            print('  /dev/kpipe0    '+{'text':'空行返回','empty':'空读','full':'满写'}[action])
+            child = subprocess.run(['sudo','-n','python3','-I',str(ROOT/'tools/pipe_demo.py'),action],cwd=lab)
+            if action != 'text' or child.returncode:
+                input('\n  回车返回 ')
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                img = str(Path(tmp)/'demo.img')
+                subprocess.run(['./sfs','format',img],cwd=lab,stdout=subprocess.DEVNULL,check=True)
+                print('  临时镜像   touch / write / append / cat / stat / ls / rm / df / fsck / q')
+                while True:
+                    line = input('  sfs > ').split(maxsplit=2)
+                    if not line:
+                        continue
+                    cmd, *args = line
+                    if cmd in ('q','quit','exit'):
+                        break
+                    if cmd not in ('touch','write','append','cat','stat','ls','rm','df','fsck'):
+                        continue
+                    count = 0 if cmd in ('ls','df','fsck') else 2 if cmd in ('write','append') else 1
+                    if len(args) != count:
+                        print('  '+cmd+['',' 文件名',' 文件名 文本'][count])
+                        continue
+                    data = args.pop() if count == 2 else ''
+                    if cmd == 'append':
+                        cmd = 'write'
+                        args.append('-a')
+                    result = subprocess.run(['./sfs',cmd,img,*args],cwd=lab,input=data,
+                                            text=True,capture_output=True)
+                    print((result.stdout+result.stderr).rstrip())
+
+
+def profile_memory(folder):
+    lab = ROOT/'labs/task1_memory'
+    if not lab.is_dir():
+        lab = ROOT/'task1'
+    with (folder/'extensions.log').open('wb') as output:
+        subprocess.run(['flock','-n',str(ROOT/'results/.lock'),'bash','-ec',
+                        'make -s user bpf && python3 profile.py'],
+                       cwd=lab,stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.STDOUT,check=True)
+
+
+def prepare(key, mode, publish=None):
+    folder = run(VIEWS[key][1],mode)
+    if key == '1':
+        if publish:
+            publish(list(pages('1',evidence(folder,'1'))))
+        try:
+            profile_memory(folder)
+        except (OSError,subprocess.CalledProcessError):
+            pass  # Keep the base measurements if the optional BPF probe fails.
+    return folder
+
+
+class Session:
+    """One owner of the prefetch queue. Publish only completed runs."""
+    def __init__(self, mode):
+        self.mode = mode
+        self.ready = {}
+        self.memory = None
+        self.pending = []
+        self.stopping = False
+        self.cv = threading.Condition()
+        self.active = None
+        self.paused = False
+        self.owner = None
+        self.thread = None
+
+    def start(self):
+        import fcntl
+        (ROOT/'results').mkdir(exist_ok=True)
+        self.owner = (ROOT/'results/.tui-session').open('a')
+        try:
+            fcntl.flock(self.owner,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.pending.clear()
+            return  # A second terminal may be observing the mutex test.
+        if subprocess.run(['sudo','-v']).returncode:
+            self.owner.close()
+            self.pending.clear()
+            return
+        self.launch()
+
+    def launch(self):
+        self.thread = threading.Thread(target=self.worker)
+        self.thread.start()
+
+    def worker(self):
+        while True:
+            with self.cv:
+                self.cv.wait_for(lambda: self.stopping or (self.pending and not self.paused))
+                if self.stopping:
+                    return
+                self.active = key = self.pending.pop(0)
+            try:
+                result = prepare(key,self.mode,self.publish_memory)
+            except Exception as exc:
+                result = exc
+            with self.cv:
+                self.ready[key] = result
+                self.active = None
+                self.cv.notify_all()
+
+    def publish_memory(self, blocks):
+        with self.cv:
+            self.memory = blocks
+            self.cv.notify_all()
+
+    def wait(self, predicate, key, title):
+        previous = None
+        while not predicate():
+            state = (self.active, self.memory is not None)
+            if state != previous:
+                previous = state
+                blocks = []
+                if key == '1':
+                    if self.memory is not None:
+                        blocks = self.memory
+                    else:
+                        text = Path('/proc/meminfo').read_text() + '\n' + Path('/proc/vmstat').read_text()
+                        blocks = [('系统内存与缺页统计 · 当前', memory_rows(text))]
+                render(title,blocks)
+                if self.active != key:
+                    status = '当前实验结束后自动开始'
+                elif key == '1' and self.memory is not None:
+                    status = '采集次缺页处理耗时'
+                else:
+                    status = {'1':'采集申请、读写和释放阶段的内存变化',
+                              '2':'比较三种调度策略',
+                              '3':'测试管道阻塞、往返延迟和吞吐量',
+                              '5':'验证文件读写与空间回收',
+                              '6':'验证内存盘读写与容量边界',
+                              '7':'比较普通互斥锁和优先级继承锁的等待时间',
+                              '8':'测量多级锁等待时间并检测循环依赖',
+                              'w':'采集不同通知阈值下的唤醒次数'}[key]
+                print('\n  '+status+'…    回车返回 ',end='',flush=True)
+            if select.select([sys.stdin],[],[],0)[0]:
+                sys.stdin.readline()
+                return False
+            self.cv.wait(.1)
+        return True
+
+    def get(self,key):
+        if not sys.stdin.isatty():
+            if key != '5':
+                subprocess.run(['sudo','-v'],check=True)
+            return prepare(key,self.mode)
+        if not self.thread:
+            self.launch()
+        with self.cv:
+            if key not in self.ready and key != self.active:
+                if key in self.pending:
+                    self.pending.remove(key)
+                elif key != '5':
+                    subprocess.run(['sudo','-v'],check=True)
+                self.pending.insert(0,key)
+                self.cv.notify_all()
+            if not self.wait(lambda: key in self.ready,key,heading(key)):
+                return None
+            result = self.ready[key]
+            if isinstance(result,Exception):
+                raise ValueError(str(result))
+            return result
+
+    @contextmanager
+    def foreground(self,key,title):
+        if not self.thread or key in ('watch','tradeoff'):
+            yield True
+            return
+        try:
+            with self.cv:
+                self.paused = True
+                available = self.wait(lambda: self.active is None,key,title)
+            yield available
+        finally:
+            with self.cv:
+                self.paused = False
+                self.cv.notify_all()
+
+    def close(self):
+        if self.thread:
+            with self.cv:
+                self.stopping = True
+                self.pending.clear()
+                self.cv.notify_all()
+            self.thread.join()
+        if self.owner:
+            self.owner.close()
+
+
+def render(title, blocks):
+    clear()
+    print('  '+title)
+    for heading, rows in blocks:
+        if not rows or any(str(v)=='' for row in rows for v in row):
+            raise ValueError('记录不完整')
+        print('\n  '+heading)
+        print('  '+table(rows).replace('\n','\n  '))
+
+
+def heading(key):
+    return '3  管道通知阈值与读进程唤醒次数' if key == 'w' else f'{key}  {VIEWS[key][0]}'
+
+
+def display(key, session, replay):
+    folder = replay.resolve() if replay else session.get(key)
+    if folder is None:
+        return
+    path = evidence(folder,key)
+    blocks = list(pages(key,path))
+    if key == '1':
+        try:
+            title, rows = next(pages('f',evidence(folder,'f')))
+            blocks.append(('次缺页处理耗时（独立采样 512 MiB）',rows))
+        except (ValueError,OSError,subprocess.CalledProcessError,IndexError):
+            blocks.append(('次缺页处理耗时', [('采样记录不可用',)]))
+    while True:
+        suffix = '  记录回放' if replay else ''
+        render(heading(key)+suffix,blocks)
+        if input('\n  回车返回    l 日志 > ').strip().lower() != 'l':
+            return
+        if shutil.which('less') and sys.stdin.isatty():
+            subprocess.run(['less','-S',str(path)],env=dict(os.environ,LESSSECURE='1'))
+        else:
+            print(path)
+            input('  回车返回 ')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--replay',type=Path,help='只读查看指定结果目录')
+    parser.add_argument('--task',choices=list(TASKS))
+    parser.add_argument('--full',action='store_true',help='完整规模')
+    args = parser.parse_args()
+    session = Session('full' if args.full else 'quick')
+    try:
+        if not args.replay and sys.stdin.isatty() and args.task in (None,'1','2','6','7','8'):
+            session.pending = [args.task] if args.task else list('12356w78')
+            session.start()
+        navigate(args,session)
+    finally:
+        session.close()
+
+
+def navigate(args,session):
+    while True:
+        section = args.task
+        if not section:
+            menu()
+            section = input('\n  q 退出 > ').strip().lower()
+            if section in ('q','0'):
+                return
+            if section not in list(TASKS):
+                continue
+        actions = MODULES.get(section,[])
+        if args.replay:
+            actions = [('管道测试','3'),('通知阈值与读进程唤醒次数','w')] if section=='3' else []
+        while True:
+            key = section
+            if actions:
+                clear()
+                print(f'  {section}  {VIEWS[section][0]}\n')
+                options = {}
+                for i,(name,target) in enumerate(actions,1):
+                    options[str(i)] = target
+                    print(f'  {i}  {name}')
+                if section == '4':
+                    print('\n  双终端观察    终端 B 先选 3，再在终端 A 选 2')
+                choice = input('\n  q '+('退出' if args.task else '返回')+' > ').strip().lower()
+                if choice in ('q','0'):
+                    break
+                if choice not in options:
+                    continue
+                key = options[choice]
+            try:
+                if key in VIEWS:
+                    display(key,session,args.replay)
+                else:
+                    with session.foreground(key,actions[int(choice)-1][0]) as available:
+                        if available:
+                            clear()
+                            interactive(key)
+            except (ValueError,IndexError,KeyError,OSError,subprocess.CalledProcessError,
+                    TypeError,csv.Error) as exc:
+                print(f'\n  {exc}')
+                input('  回车返回 ')
+            if not actions:
+                break
+        if args.task:
+            return
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (KeyboardInterrupt,EOFError):
+        print()
