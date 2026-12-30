@@ -64,6 +64,8 @@
 #include <sys/ioctl.h>
 #include <sys/sysmacros.h>
 #include <sys/file.h>
+#include <locale.h>
+#include <wchar.h>
 
 /* ================= 常量定义 ================= */
 #define SFS_MAGIC        0x53465331u	/* "SFS1" */
@@ -720,17 +722,47 @@ static void cmd_format(const char *path)
 	       MAX_DIRECT, INDIRECT_ENTRIES);
 }
 
+/* printf 的 %s 按字节填充，终端中的汉字通常占两列。 */
+static int name_columns(const char *name)
+{
+	mbstate_t state = {0};
+	int columns = 0;
+
+	while (*name) {
+		wchar_t ch;
+		size_t n = mbrtowc(&ch, name, MB_CUR_MAX, &state);
+		if (n == (size_t)-1 || n == (size_t)-2) {
+			memset(&state, 0, sizeof(state));
+			name++;
+			columns++;
+			continue;
+		}
+		int width = wcwidth(ch);
+		columns += width < 0 ? 1 : width;
+		name += n;
+	}
+	return columns;
+}
+
 /* ls: 列目录 */
 static void cmd_ls(const char *path)
 {
 	struct sfs *fs = sfs_open(path, 0);
 	struct sfs_dirent dirs[BLOCK_SIZE / DIRENT_SIZE];
-	int count;
+	int count, width = 12;
 
 	dir_load(fs, dirs, &count);
 
-	printf("%-6s %-24s %10s %8s %-20s\n",
-	       "inode", "文件名", "大小(B)", "块数", "修改时间");
+	setlocale(LC_CTYPE, "C.UTF-8");
+	for (size_t i = 0; i < BLOCK_SIZE / DIRENT_SIZE; i++) {
+		if (dirs[i].ino) {
+			int cols = name_columns(dirs[i].name);
+			if (cols > width)
+				width = cols;
+		}
+	}
+	printf("inode  文件名%*s  大小(B)  块数  修改时间\n",
+	       width - name_columns("文件名"), "");
 
 	for (size_t i = 0; i < BLOCK_SIZE / DIRENT_SIZE; i++) {
 		struct sfs_inode ino;
@@ -751,8 +783,8 @@ static void cmd_ls(const char *path)
 		t = (time_t)ino.mtime;
 		strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", localtime(&t));
 
-		printf("%-6u %-24s %10u %8d %-20s\n",
-		       dirs[i].ino, dirs[i].name, ino.size, nblk, tbuf);
+		printf("%-5u  %s%*s  %7u  %4d  %s\n", dirs[i].ino, dirs[i].name,
+		       width - name_columns(dirs[i].name), "", ino.size, nblk, tbuf);
 	}
 
 	printf("\n共 %d 个文件\n", count);

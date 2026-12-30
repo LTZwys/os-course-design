@@ -91,13 +91,16 @@ def main():
                 prefix=args.out/f'{scene}-{i+1}-{mode}'
                 with scheduler(mode,prefix.with_suffix('.log')):
                     rows,late=workload(mode,scene,args.seconds)
-                prefix.with_suffix('.json').write_text(json.dumps(dict(workers=rows,delay_ns=late),indent=2))
+                sample = dict(workers=rows,delay_ns=late)
+                if scene == 'mixed':
+                    sample['planned_releases'] = 200 * args.seconds
+                prefix.with_suffix('.json').write_text(json.dumps(sample,indent=2))
                 wall=max(x['wall_ns'] for x in rows)/1e9
                 rate=sum(x['units'] for x in rows if x['kind']!='periodic')/wall
                 row=dict(scene=scene,round=i+1,mode=mode,wall_s=round(wall,4),
                          million_iters_s=round(rate,2),
                          switches=sum(x['voluntary']+x['involuntary'] for x in rows),
-                         missed_pct=round(100*(1-len(late)/(200*args.seconds)),2) if late else '')
+                         missed_pct=round(100*(1-len(late)/sample['planned_releases']),2) if late else '')
                 for q in [50,95,99]:
                     row[f'p{q}_ms']=round(late[math.ceil(len(late)*q/100)-1]/1e6,4) if late else ''
                 print(*row.values(),flush=True)

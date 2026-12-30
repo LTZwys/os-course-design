@@ -3,6 +3,7 @@ import os
 import re
 import select
 import signal
+import shutil
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -17,12 +18,14 @@ HELP = """  compare 4 200000    无锁 / 自旋锁对照
   线程 2–16    每线程递增 1–5000000    h 帮助    q 返回"""
 
 
-def events(fd):
+def events(fd, refresh=None):
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
         try:
             record = os.read(fd, 65536)
         except BlockingIOError:
+            if refresh:
+                refresh()
             time.sleep(.03)
             continue
         header, _, body = record.partition(b';')
@@ -106,13 +109,67 @@ def kernel_log(messages):
     return records[-len(messages):]
 
 
-def observe(fd, mode, n, loops, trace=None):
+class MutexScreen:
+    """Combine task samples and kernel messages in one terminal frame."""
+    def __init__(self, n):
+        self.n = n
+        self.lines = []
+        self.previous = []
+        self.next_sample = 0
+        self.tty = sys.stdout.isatty() and os.getenv('TERM') != 'dumb'
+
+    def draw(self, owner, waiting, finished, final=False):
+        now = time.monotonic()
+        if not final and now < self.next_sample:
+            return
+        self.next_sample = now + .15
+        output = sp.check_output(['ps','-e','-o','pid=,comm=,stat='],text=True)
+        states = {tid:(pid,state) for pid,tid,state in
+                  re.findall(r'^\s*(\d+)\s+oslock(\d+)\s+(\S)',output,re.M)}
+        top = ['  互斥锁    持锁睡眠 1 秒', '', '  线程    进程号    状态    当前操作']
+        for i in range(self.n):
+            tid = str(i)
+            pid, state = states.get(tid,('—','—'))
+            if tid in finished:
+                role = '已完成'
+            elif tid == owner:
+                role = '持锁睡眠' if state in ('D','S') else '持有互斥锁'
+            elif tid in waiting:
+                role = '等待互斥锁' if state in ('D','S') else '尝试获取锁'
+            else:
+                role = '—'
+            top.append(f'  T{i:<3}  {pid:>8}      {state}     {role}')
+        top += ['', '  时间       线程    内核日志']
+        room = max(1,shutil.get_terminal_size().lines-len(top)-2)
+        frame = top + self.lines[-room:]
+        if frame == self.previous:
+            return
+        if self.tty:
+            changes = [f'\033[{i+1};1H\033[2K{line}' for i,line in enumerate(frame)
+                       if i >= len(self.previous) or self.previous[i] != line]
+            print(''.join(changes)+f'\033[{len(frame)+1};1H\033[J',end='',flush=True)
+        elif final:
+            print('\n'.join(top+self.lines),flush=True)
+        self.previous = frame
+
+
+def observe(fd, mode, n, loops, trace=None, screen=None):
     owner = start = None
     waiting, finished = set(), set()
     messages = []
     sleeping = {}
-    transitions = completed = 0
-    for stamp, msg in events(fd):
+    completed = 0
+    def refresh():
+        screen.draw(owner,waiting,finished)
+
+    def log_event(text):
+        line = f'  {stamp-start:5.2f} 秒   T{tid}      {text}'
+        if screen:
+            screen.lines.append(line)
+        else:
+            print(line,flush=True)
+
+    for stamp, msg in events(fd,refresh if screen else None):
         messages.append(msg)
         final = re.fullmatch(fr'mode={mode} final=(\d+) expected=(\d+)', msg)
         if final:
@@ -124,10 +181,10 @@ def observe(fd, mode, n, loops, trace=None):
             if mode == 2:
                 if waiting or completed != n:
                     raise RuntimeError('临界区记录不完整')
-                print(f'\n  计数 {actual}/{expected}    日志区间重叠 0 次    睡眠后唤醒并获锁 {transitions if trace else "—"}/{n-1}')
-            else:
-                name = '无锁  ' if mode == 0 else '自旋锁'
-                print(f'  {name}    {expected:>9}    {actual:>9}    {expected-actual:>9}')
+                if screen:
+                    screen.draw(owner,waiting,finished,final=True)
+                else:
+                    print(f'  最终计数 {actual}/{expected}')
             if mode and actual != expected:
                 raise RuntimeError('加锁计数与预期不符')
             return snapshots, actual
@@ -139,7 +196,7 @@ def observe(fd, mode, n, loops, trace=None):
             waiting.add(tid)
             if start is None:
                 start = stamp
-            print(f'  {stamp-start:5.2f} s    T{tid}    {event}',flush=True)
+            log_event(event)
         elif event.startswith('已获取锁'):
             if owner is not None:
                 raise RuntimeError(f'临界区重叠：T{owner} 尚未释放，T{tid} 已进入')
@@ -149,33 +206,30 @@ def observe(fd, mode, n, loops, trace=None):
             if start is None:
                 start = stamp
             owner = tid
-            entered = stamp
             status = ''
             if tid in sleeping:
-                pid, state = sleeping[tid]
-                status = f'睡眠({state}) → '
+                pid, _ = sleeping[tid]
                 if trace and re.search(fr'sched_wakeup:\s+comm=oslock{tid} pid={pid}\b', trace.read_text()):
-                    transitions += 1
-                    status = f'睡眠({state}) → 唤醒 → '
-            print(f'  {stamp-start:5.2f} s    T{tid}    {status}{event}',flush=True)
+                    status = '唤醒后'
+            log_event(status+event)
         elif event.startswith('即将释放锁'):
             if owner != tid:
                 raise RuntimeError('释放事件不匹配')
             completed += 1
             if event.split()[-1] != f'count={completed}':
                 raise RuntimeError('临界区计数异常')
-            print(f'  {stamp-start:5.2f} s    T{tid}    {event}    持锁 {stamp-entered:.2f} s',flush=True)
+            log_event(event.replace('count=', '共享计数 '))
             owner = None
         if owner is not None and len(waiting) == n-1 and not completed:
             time.sleep(.12)
             if trace:
                 trace.write_text('\n')
             sleeping = sleepers(waiting)
-            names = ' '.join('T'+tid for tid in sorted(sleeping)) or '未采到'
-            print(f'             T{owner} 持锁    等锁睡眠  {names}',flush=True)
+            if screen:
+                refresh()
 
 
-def run(mode, n, loops):
+def run(mode, n, loops, screen=None):
     if Path('/sys/module/oslocks').exists():
         raise RuntimeError('oslocks 正在使用')
     fd = os.open('/dev/kmsg', os.O_RDONLY | os.O_NONBLOCK)
@@ -185,7 +239,7 @@ def run(mode, n, loops):
         try:
             if mode == 2:
                 with wake_trace() as trace:
-                    return observe(fd, mode, n, loops, trace)
+                    return observe(fd, mode, n, loops, trace, screen)
             return observe(fd, mode, n, loops)
         finally:
             sp.run(['rmmod','oslocks'],check=True)
@@ -206,21 +260,16 @@ def command(args):
         print(f'  长临界区    {n} 线程    mutex_lock → msleep(1000) → count++ → unlock\n')
         run(2,n,1)
         return
-    print(f'  短临界区    count++    {n} 线程 × {loops} 次    初值 0\n')
-    print('  模式           预期         实测         丢失')
-    by_mode = {}
-    for mode in {'none':[0], 'spin':[1], 'compare':[0,1]}[name]:
-        snapshots, actual = run(mode,n,loops)
-        if mode == 0:
-            lost = n*loops - actual
-        by_mode[mode] = snapshots
-    print('\n  dmesg · 各线程结束时的共享计数快照')
-    print('  线程     '+ '       '.join('无锁' if m == 0 else '自旋锁' for m in by_mode))
+    modes = {'none':[0], 'spin':[1], 'compare':[0,1]}[name]
+    title = '无锁' if name == 'none' else '自旋锁'
+    print(f'  {title}    {n} 个线程各加 {loops} 次    初始值 0\n',flush=True)
+    results = [run(m,n,loops) for m in modes]
+    print('  线程结束时的共享计数\n')
+    print('  线程    '+''.join('        无锁' if m==0 else '      自旋锁' for m in modes))
     for tid in range(n):
-        print(f'  T{tid:<3}'+''.join(f'{values[tid]:>12}' for values in by_mode.values()))
-    if name == 'compare':
-        print(f'\n  无锁丢失 {lost} 次    自旋锁计数与预期一致' if lost else
-              '\n  本轮两组计数均符合预期，未观察到丢失更新')
+        print(f'  T{tid:<6} '+''.join(f'{snapshots[tid]:>12}' for snapshots,_ in results))
+    print('\n  预期值  '+''.join(f'{n*loops:>12}' for _ in results))
+    print('  最终值  '+''.join(f'{value:>12}' for _,value in results)+'\n')
 
 
 def interrupted(*_):
@@ -235,7 +284,10 @@ if __name__ == '__main__':
         sys.exit(0)
     if sys.argv[1:] in (['short'], ['long']):
         try:
-            command(['compare' if sys.argv[1] == 'short' else 'mutex'])
+            if sys.argv[1] == 'long':
+                run(2,4,1,MutexScreen(4))
+            else:
+                command(['compare'])
         except (OSError, RuntimeError, sp.SubprocessError) as exc:
             sys.exit(str(exc))
         sys.exit(0)

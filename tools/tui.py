@@ -1,6 +1,7 @@
 """One experiment per terminal screen. Parse only the selected run's evidence."""
 import argparse
 import csv
+import json
 import os
 import re
 import shutil
@@ -29,7 +30,7 @@ VIEWS = {
     '8': ('多级锁依赖感知调度', 'chain', 'samples.csv'),
 }
 TASKS = '12345678'
-POLICY = {'default': '默认', 'fixed': '固定', 'adaptive': '自适应'}
+POLICY = {'default': '默认调度', 'fixed': '固定时间片', 'adaptive': '自适应时间片'}
 
 
 def width(s):
@@ -108,20 +109,51 @@ def pages(key, path):
             prev = faults
         yield f'申请 {size} MiB    页大小 {int(page_bytes)/1024:g} KiB    内存单位 MiB', rows
     elif key == '2':
-        records = data()
-        for scene, title, cols, fields in [
-            ('cpu', '8 个计算进程 / 2 vCPU', ('完成 (s)', '切换次数'), ('wall_s', 'switches')),
-            ('mixed', '6 计算 + 2 周期 / 2 vCPU', ('P95 (ms)', '错过周期 %'), ('p95_ms', 'missed_pct')),
-        ]:
-            rows = [('策略', *cols)]
-            for mode, name in POLICY.items():
-                record, = [r for r in records if r['scene'] == scene and r['mode'] == mode]
-                rows.append((name, *(record[f] for f in fields)))
-            yield title, rows
+        cpu = {r['mode']: r for r in data() if r['scene']=='cpu'}
+        with (path.parent/'summary.csv').open(encoding='utf8') as f:
+            mixed = [r for r in csv.DictReader(f) if r['scene']=='mixed']
+        rounds = len({r['round'] for r in mixed})
+        rows = [('调度策略','完成时间（秒）','上下文切换次数')]
+        for mode, name in POLICY.items():
+            rows.append((name, cpu[mode]['wall_s'], cpu[mode]['switches']))
+        label = f'（{rounds} 轮中位数）' if rounds > 1 else ''
+        yield '8 个计算进程完成相同工作量，使用 2 个虚拟 CPU'+label, rows
+
+        rows = [('调度策略','计划次数','实际执行','跳过次数','平均唤醒延迟（毫秒）')]
+        for mode, name in POLICY.items():
+            delays = []
+            planned = 0
+            runs = [r for r in mixed if r['mode']==mode]
+            if not rounds or len(runs)!=rounds:
+                raise ValueError('周期任务记录不完整')
+            for rec in runs:
+                raw = path.parent/f"mixed-{rec['round']}-{mode}.json"
+                sample = json.loads(raw.read_text(encoding='utf8'))
+                values = sample['delay_ns']
+                total = sample.get('planned_releases')
+                if total is None:
+                    # Older logs record the skip percentage, rounded to two decimals.
+                    # Two workers each have 100 releases/s for 1–300 whole seconds.
+                    total, = [n for n in range(200,60001,200)
+                              if round(100*(1-len(values)/n),2)==float(rec['missed_pct'])]
+                if not 0 < len(values) <= total:
+                    raise ValueError('周期任务执行次数异常')
+                planned += total
+                delays.extend(values)
+            rows.append((name,planned,len(delays),planned-len(delays),
+                         f'{statistics.mean(delays)/1e6:.3f}'))
+        label = f'（{rounds} 轮合计）' if rounds > 1 else ''
+        yield '6 个计算进程，2 个周期进程（周期 10 毫秒）'+label, rows
+
         log = path.parent/'mixed-1-adaptive.log'
         if log.exists():
-            counts = re.findall(r'(\d+ms)=(\d+)',log.read_text())
-            yield '混合负载  ·  自适应第 1 轮', [('时间片','入队次数'), *counts]
+            counts = re.findall(r'(\d+)ms=(\d+)',log.read_text())
+            total = sum(int(n) for _,n in counts)
+            if not total:
+                raise ValueError('缺少时间片分配记录')
+            yield '混合负载下的自适应时间片分配（第 1 轮）', [
+                ('时间片长度','分配次数','分配占比'),
+                *((ms+' 毫秒',n,f'{int(n)/total:.1%}') for ms,n in counts)]
     elif key == '3':
         readers = find(r'^(reader|writer) blocked (\S+) (.+)$', 2)
         sizes = find(r'PASS \w+ first, wraparound (\d+) bytes', 2)
@@ -264,27 +296,13 @@ def menu():
 MODULES = {
     '3': [('终端收发','text'),('空缓冲区读阻塞','empty'),('满缓冲区写阻塞','full'),
           ('读写校验与管道性能对比','3'),('通知阈值与读进程唤醒次数','w')],
-    '4': [('自旋锁与无锁计数对比','short'),('互斥锁的睡眠与唤醒','long'),
-          ('观察线程状态（第二终端）','watch'),('两种锁的适用场景','tradeoff'),
-          ('自定义线程数与递增次数','locks')],
+    '4': [('自旋锁','short'),('互斥锁','long')],
     '5': [('文件命令交互','sfs'),('文件读写与空间回收测试','5')],
 }
 
 
 def interactive(action):
     import fcntl
-    if action == 'tradeoff':
-        print('  临界区              锁的代价\n')
-        print('  长操作 + spinlock   竞争者忙等，占用 CPU，持锁时禁止睡眠')
-        print('  短操作 + mutex      无竞争有快速路径，竞争时可能睡眠、唤醒和切换')
-        print('  本实验              count++ 用 spinlock，msleep(1000) 用 mutex')
-        input('\n  回车返回 ')
-        return
-    if action == 'watch':
-        # The observer must not contend for the experiment lock.
-        subprocess.run(['sudo','python3','-I',str(ROOT/'tools/lock_demo.py'),'watch'])
-        input('  回车返回 ')
-        return
     pipe = action != 'sfs'
     lab = ROOT/('labs/task3_pipe' if pipe else 'labs/task5_filesystem')
     if not lab.is_dir():
@@ -292,17 +310,20 @@ def interactive(action):
     (ROOT/'results').mkdir(exist_ok=True)
     with (ROOT/'results/.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if action in ('locks','short','long'):
-            lab = ROOT/'labs/task4_locks'
+        if action in ('short','long','disk'):
+            disk = action == 'disk'
+            lab = ROOT/('labs/task6_ramdisk' if disk else 'labs/task4_locks')
             if not lab.is_dir():
-                lab = ROOT/'task4'
+                lab = ROOT/('task6' if disk else 'task4')
             build = subprocess.run(['make','-s','-C',f'/lib/modules/{os.uname().release}/build',
                                     f'M={lab}','modules'],capture_output=True,text=True)
             if build.returncode:
                 raise ValueError('\n'.join((build.stdout+build.stderr).splitlines()[-4:]))
+            if disk:
+                subprocess.run(['sudo','python3','-I',str(ROOT/'tools/ram_demo.py')],cwd=lab,check=True)
+                return
             subprocess.run(['sudo','python3','-I',str(ROOT/'tools/lock_demo.py'),action],cwd=lab)
-            if action != 'locks':
-                input('  回车返回 ')
+            input('  回车返回 ')
             return
         if pipe:
             subprocess.run(['sudo','-v'],check=True)
@@ -475,7 +496,7 @@ class Session:
 
     @contextmanager
     def foreground(self,key,title):
-        if not self.thread or key in ('watch','tradeoff'):
+        if not self.thread:
             yield True
             return
         try:
@@ -513,11 +534,62 @@ def heading(key):
     return '3  管道通知阈值与读进程唤醒次数' if key == 'w' else f'{key}  {VIEWS[key][0]}'
 
 
+def show_events(logs):
+    lines = [line for title,items in logs for line in ['── '+title+' ──', *items]]
+    pos = 0
+    while True:
+        size = max(1,shutil.get_terminal_size().lines-5)
+        clear()
+        print(f'  相对时间（毫秒）   来源与事件    {pos//size+1}/{(len(lines)+size-1)//size} 页\n')
+        print('\n'.join(lines[pos:pos+size]))
+        answer = input('\n  回车下一页    b 上一页    q 返回 > ').strip().lower()
+        if answer == 'q':
+            return
+        if answer == 'b':
+            pos = max(0,pos-size)
+        elif pos+size<len(lines):
+            pos += size
+        else:
+            return
+
+
+def show_comparison(key, session, replay, path):
+    if __package__:
+        from .trace_view import comparison
+    else:
+        from trace_view import comparison
+    while True:
+        blocks,logs = comparison(path.parent,key)
+        title = heading(key) + ('  记录回放' if replay else '')
+        origin = '高优先级线程' if key=='7' else 'T3'
+        render(title+'\n  从 '+origin+' 请求锁开始计时，单位为毫秒',blocks)
+        if key=='7':
+            print('\n  — 表示等待期间没有该事件')
+        retry = '' if replay else '    r 重测'
+        action = input('\n  回车返回    l 事件日志    s 汇总'+retry+' > ').strip().lower()
+        if action=='l':
+            show_events(logs)
+        elif action=='s':
+            render(title,list(pages(key,path)))
+            input('\n  回车返回 ')
+        elif action=='r' and not replay:
+            with session.cv:
+                session.ready.pop(key,None)
+            folder = session.get(key)
+            if folder is None:
+                return
+            path = evidence(folder,key)
+        else:
+            return
+
+
 def display(key, session, replay):
     folder = replay.resolve() if replay else session.get(key)
     if folder is None:
         return
     path = evidence(folder,key)
+    if key in ('7','8'):
+        return show_comparison(key,session,replay,path)
     blocks = list(pages(key,path))
     if key == '1':
         try:
@@ -545,8 +617,8 @@ def main():
     args = parser.parse_args()
     session = Session('full' if args.full else 'quick')
     try:
-        if not args.replay and sys.stdin.isatty() and args.task in (None,'1','2','6','7','8'):
-            session.pending = [args.task] if args.task else list('12356w78')
+        if not args.replay and sys.stdin.isatty() and args.task in (None,'1','2','7','8'):
+            session.pending = [args.task] if args.task else list('1235w78')
             session.start()
         navigate(args,session)
     finally:
@@ -575,8 +647,6 @@ def navigate(args,session):
                 for i,(name,target) in enumerate(actions,1):
                     options[str(i)] = target
                     print(f'  {i}  {name}')
-                if section == '4':
-                    print('\n  双终端观察    终端 B 先选 3，再在终端 A 选 2')
                 choice = input('\n  q '+('退出' if args.task else '返回')+' > ').strip().lower()
                 if choice in ('q','0'):
                     break
@@ -584,7 +654,12 @@ def navigate(args,session):
                     continue
                 key = options[choice]
             try:
-                if key in VIEWS:
+                if key == '6' and not args.replay:
+                    with session.foreground('disk',heading(key)) as available:
+                        if available:
+                            clear()
+                            interactive('disk')
+                elif key in VIEWS:
                     display(key,session,args.replay)
                 else:
                     with session.foreground(key,actions[int(choice)-1][0]) as available:

@@ -4,6 +4,10 @@
 
 ## 运行与复核
 
+在项目根目录执行 `bash oslab.sh tui --task 8`。首屏对照三级锁依赖的第 1 轮。沿 `T3 → T2 → T1 → T0` 找到持锁者 T0，按 `l` 查看 T3 请求锁后，T0 和干扰线程各自何时调入，再核对 T3 的获锁时间。
+
+优先入队次数统计整轮调度器操作。线程实际得到 CPU 的时刻以内核 `sched_switch` 记录为准。循环等待检测单独运行，不能把拒绝请求的事件拼进前一轮时间线。按 `s` 查看汇总，按 `r` 重新采集。
+
 Ubuntu 26.04 x86-64 虚拟机中用普通用户从项目根目录启动。沿用第 2 题和 pi 的构建环境，需要 gcc、make、clang、bpftool、libbpf、libelf、zlib 开发包、Python 3、sudo、flock、至少两个可用 CPU、内核 BTF、tracefs 与空闲的 sched_ext。仅在独立实验虚拟机中运行。部分切换模式仍会影响机器上其他显式选择 SCHED_EXT 的任务。
 
 ```bash
