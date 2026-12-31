@@ -24,7 +24,6 @@ VIEWS = {
     '4': ('临界区管理', '4', 'task4.log'),
     '5': ('简易文件系统', '5', 'task5.log'),
     '6': ('新增Linux驱动程序', '6', 'task6.log'),
-    'f': ('次缺页处理耗时分布', 'extensions', 'extensions.log'),
     'w': ('管道通知阈值对读进程唤醒次数的影响', 'extensions', 'extensions.log'),
     '7': ('优先级反转与优先级继承', 'pi', 'summary.csv'),
     '8': ('多级锁依赖感知调度', 'chain', 'samples.csv'),
@@ -206,11 +205,6 @@ def pages(key, path):
         yield '/dev/osram0  ·  写入并读回 256 MiB', [
             ('检查', '输出'), ('SHA-256', '一致' if a == b else '不一致'),
             ('末扇区', '可读写'), ('容量边界', 'EOF')]
-    elif key == 'f':
-        if 'PASS extensions' not in text:
-            require('PASS gated memtest')
-        calls = one(r'有效调用数\s*:\s*(\d+)')
-        yield f'缺页处理  ·  有效调用 {calls} 次', [('次缺页','耗时区间')] + find(r'次缺页 (P\d+) (.+)',3)
     elif key == 'w':
         require('PASS extensions')
         yield '512 次写入 × 64 B', [('通知阈值 (B)','驱动通知次数','读进程唤醒次数','读进程调入次数')] + find(
@@ -362,34 +356,11 @@ def interactive(action):
                     print((result.stdout+result.stderr).rstrip())
 
 
-def profile_memory(folder):
-    lab = ROOT/'labs/task1_memory'
-    if not lab.is_dir():
-        lab = ROOT/'task1'
-    with (folder/'extensions.log').open('wb') as output:
-        subprocess.run(['flock','-n',str(ROOT/'results/.lock'),'bash','-ec',
-                        'make -s user bpf && python3 profile.py'],
-                       cwd=lab,stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.STDOUT,check=True)
-
-
-def prepare(key, mode, publish=None):
-    folder = run(VIEWS[key][1],mode)
-    if key == '1':
-        if publish:
-            publish(list(pages('1',evidence(folder,'1'))))
-        try:
-            profile_memory(folder)
-        except (OSError,subprocess.CalledProcessError):
-            pass  # Keep the base measurements if the optional BPF probe fails.
-    return folder
-
-
 class Session:
     """One owner of the prefetch queue. Publish only completed runs."""
     def __init__(self, mode):
         self.mode = mode
         self.ready = {}
-        self.memory = None
         self.pending = []
         self.stopping = False
         self.cv = threading.Condition()
@@ -425,7 +396,7 @@ class Session:
                     return
                 self.active = key = self.pending.pop(0)
             try:
-                result = prepare(key,self.mode,self.publish_memory)
+                result = run(VIEWS[key][1],self.mode)
             except Exception as exc:
                 result = exc
             with self.cv:
@@ -433,29 +404,19 @@ class Session:
                 self.active = None
                 self.cv.notify_all()
 
-    def publish_memory(self, blocks):
-        with self.cv:
-            self.memory = blocks
-            self.cv.notify_all()
-
     def wait(self, predicate, key, title):
-        previous = None
+        previous = object()
         while not predicate():
-            state = (self.active, self.memory is not None)
+            state = self.active
             if state != previous:
                 previous = state
                 blocks = []
                 if key == '1':
-                    if self.memory is not None:
-                        blocks = self.memory
-                    else:
-                        text = Path('/proc/meminfo').read_text() + '\n' + Path('/proc/vmstat').read_text()
-                        blocks = [('系统内存与缺页统计 · 当前', memory_rows(text))]
+                    text = Path('/proc/meminfo').read_text() + '\n' + Path('/proc/vmstat').read_text()
+                    blocks = [('系统内存与缺页统计 · 当前', memory_rows(text))]
                 render(title,blocks)
                 if self.active != key:
                     status = '当前实验结束后自动开始'
-                elif key == '1' and self.memory is not None:
-                    status = '采集次缺页处理耗时'
                 else:
                     status = {'1':'采集申请、读写和释放阶段的内存变化',
                               '2':'比较三种调度策略',
@@ -476,7 +437,7 @@ class Session:
         if not sys.stdin.isatty():
             if key != '5':
                 subprocess.run(['sudo','-v'],check=True)
-            return prepare(key,self.mode)
+            return run(VIEWS[key][1],self.mode)
         if not self.thread:
             self.launch()
         with self.cv:
@@ -534,23 +495,84 @@ def heading(key):
     return '3  管道通知阈值与读进程唤醒次数' if key == 'w' else f'{key}  {VIEWS[key][0]}'
 
 
-def show_events(logs):
-    lines = [line for title,items in logs for line in ['── '+title+' ──', *items]]
+def show_events(logs, raw=False):
+    size = max(1,shutil.get_terminal_size().lines-6)
+    pages = [(title,items[i:i+size]) for title,items in logs
+             for i in range(0,len(items),size)]
     pos = 0
     while True:
-        size = max(1,shutil.get_terminal_size().lines-5)
         clear()
-        print(f'  相对时间（毫秒）   来源与事件    {pos//size+1}/{(len(lines)+size-1)//size} 页\n')
-        print('\n'.join(lines[pos:pos+size]))
+        heading = '原始记录（纳秒）  event 类型  0 切换  1 唤醒  2 优先级' if raw else '相对时间（毫秒）   来源与事件'
+        print(f'  {heading}    {pos+1}/{len(pages)} 页')
+        title,lines = pages[pos]
+        print('── '+title+' ──')
+        print('\n'.join(lines))
         answer = input('\n  回车下一页    b 上一页    q 返回 > ').strip().lower()
         if answer == 'q':
             return
         if answer == 'b':
-            pos = max(0,pos-size)
-        elif pos+size<len(lines):
-            pos += size
+            pos = max(0,pos-1)
+        elif pos+1<len(pages):
+            pos += 1
         else:
             return
+
+
+def event_line(row):
+    stamp,src,op,desc = row
+    tag = f'{src}  {op:<16}'
+    if sys.stdout.isatty() and os.environ.get('TERM')!='dumb' and 'NO_COLOR' not in os.environ:
+        code = 36 if src=='内核' else 33
+        tag = f'\033[{code}m{tag}\033[0m'
+    return f'{stamp}  {tag}  {desc}'
+
+
+def chain_screen(title, blocks, logs, retry):
+    labels = ['1 普通队列','2 依赖感知','3 循环检测']
+    group = page = 0
+    while True:
+        header,note,rows = blocks[group]
+        size = max(1,shutil.get_terminal_size().lines-4)
+        last = (len(rows)-1)//size
+        page = min(page,last)
+        clear()
+        tabs = '  '.join(f'[{name}]' if i==group else name for i,name in enumerate(labels))
+        print(f'  {title}  {tabs}')
+        print(f'  {header}')
+        print(f'  毫秒  {note}    {page+1}/{last+1} 页')
+        for row in rows[page*size:(page+1)*size]:
+            print('  '+event_line(row))
+        key = input('  n 下页  b 上页  l 原始记录  s 汇总'+retry+'  回车返回 > ').strip().lower()
+        if key in ('1','2','3'):
+            group,page = int(key)-1,0
+        elif key=='n':
+            page = min(page+1,last)
+        elif key=='b':
+            page = max(0,page-1)
+        elif key=='l':
+            show_events([logs[group]],raw=True)
+        elif key in ('','q','s') or (key=='r' and retry):
+            return key
+
+
+def lock_timelines(title, blocks):
+    lines = []
+    for name,items in blocks:
+        lines.append(name)
+        lines.extend(event_line(row) for row in items)
+    pos = 0
+    while True:
+        clear()
+        print(f'  {title}   第 1 轮   L 持锁计算 20 ms   M 计算 100 ms')
+        print('  相对时间（毫秒）  各组以 H 请求锁为 0')
+        size = max(1,shutil.get_terminal_size().lines-3)
+        for line in lines[pos:pos+size]:
+            print('  '+line)
+        if pos+size>=len(lines):
+            return
+        if input('  回车继续    q 跳过 > ').strip().lower()=='q':
+            return
+        pos += size
 
 
 def show_comparison(key, session, replay, path):
@@ -561,14 +583,14 @@ def show_comparison(key, session, replay, path):
     while True:
         blocks,logs = comparison(path.parent,key)
         title = heading(key) + ('  记录回放' if replay else '')
-        origin = '高优先级线程' if key=='7' else 'T3'
-        render(title+'\n  从 '+origin+' 请求锁开始计时，单位为毫秒',blocks)
-        if key=='7':
-            print('\n  — 表示等待期间没有该事件')
         retry = '' if replay else '    r 重测'
-        action = input('\n  回车返回    l 事件日志    s 汇总'+retry+' > ').strip().lower()
+        if key=='7':
+            lock_timelines(title,blocks)
+            action = input('  回车返回    l 原始记录    s 汇总'+retry+' > ').strip().lower()
+        else:
+            action = chain_screen(title,blocks,logs,retry)
         if action=='l':
-            show_events(logs)
+            show_events(logs,raw=key=='7')
         elif action=='s':
             render(title,list(pages(key,path)))
             input('\n  回车返回 ')
@@ -591,12 +613,6 @@ def display(key, session, replay):
     if key in ('7','8'):
         return show_comparison(key,session,replay,path)
     blocks = list(pages(key,path))
-    if key == '1':
-        try:
-            title, rows = next(pages('f',evidence(folder,'f')))
-            blocks.append(('次缺页处理耗时（独立采样 512 MiB）',rows))
-        except (ValueError,OSError,subprocess.CalledProcessError,IndexError):
-            blocks.append(('次缺页处理耗时', [('采样记录不可用',)]))
     while True:
         suffix = '  记录回放' if replay else ''
         render(heading(key)+suffix,blocks)
